@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::exec::{Exec, ExecOut, ShellOpts};
-use crate::util::{fmt_systemd_ts, now_ms};
+use crate::util::{Lock, fmt_systemd_ts, now_ms};
 
 pub const DIR: &str = "/home/arkadmin/ark-manager";
 
@@ -158,11 +158,11 @@ impl FakeVm {
 
     /// Make every following call fail with `reason` (`None` brings the host back).
     pub fn set_down(&self, reason: Option<&str>) {
-        *self.down.lock().expect("down lock") = reason.map(str::to_string);
+        *self.down.lk() = reason.map(str::to_string);
     }
 
     fn check_up(&self) -> Result<(), String> {
-        match &*self.down.lock().expect("down lock") {
+        match &*self.down.lk() {
             Some(e) => Err(e.clone()),
             None => Ok(()),
         }
@@ -215,7 +215,7 @@ impl FakeVm {
         static R_STOPDEL: OnceLock<Regex> = OnceLock::new();
         static R_MCF: OnceLock<Regex> = OnceLock::new();
         static R_GREPF: OnceLock<Regex> = OnceLock::new();
-        let mut s = self.s.lock().expect("fake vm lock");
+        let mut s = self.s.lk();
 
         // discoverMaps
         if script.contains("===MAP:") {
@@ -697,8 +697,7 @@ impl Exec for FakeVm {
                 .unwrap_or(target)
                 .replace("'\\''", "'");
             self.s
-                .lock()
-                .expect("fake vm lock")
+                .lk()
                 .files
                 .insert(target, opts.input.unwrap_or_default());
             return Ok(ok(""));

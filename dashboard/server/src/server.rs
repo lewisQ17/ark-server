@@ -19,8 +19,8 @@ use crate::ark::{self, ArkInstance, DiscoveredMap};
 use crate::config::{Config, OFFICIAL_MAPS};
 use crate::exec::{Exec, ShellOpts};
 use crate::util::{
-    emblem_for, js_number, js_round, js_str, js_str_opt, lenient_base64, now_ms, num, parse_feed,
-    parse_int, parse_systemd_ts, suggest_ports, to_fixed, truthy, uptime_str,
+    Lock, emblem_for, js_number, js_round, js_str, js_str_opt, lenient_base64, now_ms, num,
+    parse_feed, parse_int, parse_systemd_ts, suggest_ports, to_fixed, truthy, uptime_str,
 };
 
 const CATALOG: &str = include_str!("catalog.json");
@@ -100,7 +100,7 @@ impl AppState {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
-        f(&mut self.inner.lock().expect("state lock"))
+        f(&mut self.inner.lk())
     }
 
     fn ark(&self, id: &str) -> Option<Arc<ArkInstance>> {

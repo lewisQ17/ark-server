@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::Response;
 
+use crate::util::Lock;
+
 /// The four fixed headers every response carries (`securityHeaders`).
 pub fn apply_headers(r: &mut Response) {
     let h = r.headers_mut();
@@ -171,7 +173,7 @@ impl Throttle {
 
     /// Forget stale records for `ip` before a request is judged.
     pub fn expire(&self, ip: &str, now: u64) {
-        let mut f = self.fails.lock().expect("throttle lock");
+        let mut f = self.fails.lk();
         if f.get(ip)
             .is_some_and(|r| now.saturating_sub(r.1) > self.window_ms)
         {
@@ -181,7 +183,7 @@ impl Throttle {
 
     /// Count one failed login and return how long to hold the answer back.
     pub fn failed(&self, ip: &str, now: u64) -> u64 {
-        let mut f = self.fails.lock().expect("throttle lock");
+        let mut f = self.fails.lk();
         let r = f.entry(ip.to_string()).or_insert((0, now));
         r.0 += 1;
         r.1 = now;
@@ -206,6 +208,25 @@ mod tests {
             );
         }
         h
+    }
+
+    /// ADR-010: a panic while the throttle lock is held poisons the mutex. Before, every later login then
+    /// panicked on `expect` (the login route was dead until a restart); now the throttle keeps counting.
+    #[test]
+    fn throttle_survives_a_poisoned_lock() {
+        let t = std::sync::Arc::new(Throttle::new(60_000, 250, 3_000));
+        let t2 = t.clone();
+        let r = std::thread::spawn(move || {
+            let _g = t2.fails.lk();
+            panic!("panic while holding the throttle lock");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(t.fails.is_poisoned());
+        assert_eq!(t.failed("10.0.0.1", 1_000), 250);
+        assert_eq!(t.failed("10.0.0.1", 1_100), 500);
+        t.expire("10.0.0.1", 100_000);
+        assert_eq!(t.failed("10.0.0.1", 100_000), 250);
     }
 
     #[test]

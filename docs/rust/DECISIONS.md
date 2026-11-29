@@ -78,3 +78,13 @@ Node original, which is gone; the 167 requests themselves live in `app-cases/`),
 Kept: `stubs.js`, `fake-vm.js`, `run-rust-pve.js` (the replay runs on them) and `fake.rs` (`ARK_EXEC_MODE=fake`, used by
 `tests/server.rs`). Proof after the cleanup: `cargo test` 57, clippy `-D warnings`, replay 167/167.
 Roll back to before this cleanup: commit `b4e5a76`; the Node backend: `b4e5a76^`.
+
+## ADR-010: Mutexes without poisoning (2026-11-29)
+Context: every `std::sync::Mutex` (login throttle, ARK caches, server state, exec history/cpu, fake VM) was taken with
+`.lock().expect(..)`. One panic while such a lock is held poisons it, and from then on every request that touches it
+panics too: the login route (throttle) or the whole API (state) stays dead until a restart.
+Decision: `util::Lock::lk()` = `lock().unwrap_or_else(PoisonError::into_inner)`; all call sites use it. The data behind
+these locks is caches, counters and poller state that is rewritten on the next use, so taking over the lock is safe.
+Not `parking_lot`: no extra dependency for one line. The async `tokio::sync::Mutex`es (queue, Proxmox ticket) do not poison.
+Test: `security::tests::throttle_survives_a_poisoned_lock`. Proof: `cargo test` 58, clippy `-D warnings`, replay 167/167.
+Roll back: commit `e1bbe98` (state before).

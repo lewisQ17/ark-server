@@ -2,9 +2,22 @@
 //! (string coercion, `parseFloat`, `Math.round`, `toFixed`, regex corner cases).
 
 use serde_json::{Map, Number, Value};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use regex::Regex;
+
+/// Mutex without poisoning (ADR-010). A panic while a lock is held (one bad request, one failed poll) must not turn
+/// every later `lock()` into a panic: that would take down the login throttle, the caches and the state for good.
+/// The data behind these locks is caches, counters and the poller state, all of which are rewritten on the next use.
+pub trait Lock<T> {
+    fn lk(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Lock<T> for Mutex<T> {
+    fn lk(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// JavaScript `\s` (WhiteSpace + LineTerminator).
 pub fn js_ws(c: char) -> bool {

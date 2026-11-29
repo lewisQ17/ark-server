@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::config::ArkCfg;
 use crate::exec::{Exec, ShellOpts};
 use crate::util::{
-    ascii_safe, conf_get, js_number, js_round, js_str, js_trim, match_kv_greedy, now_ms, num,
+    Lock, ascii_safe, conf_get, js_number, js_round, js_str, js_trim, match_kv_greedy, now_ms, num,
     num_str, parse_conf, parse_float, parse_int, redact_secrets, shq, slice_units, truthy,
 };
 
@@ -320,7 +320,7 @@ impl ArkInstance {
         if !self.cfg.rcon_password_override.is_empty() {
             return Ok(self.cfg.rcon_password_override.clone());
         }
-        if let Some(p) = self.caches.lock().expect("lock").pw.clone() {
+        if let Some(p) = self.caches.lk().pw.clone() {
             return Ok(p);
         }
         let def_conf = format!("{}/config/server-defaults.conf", self.dir);
@@ -339,7 +339,7 @@ impl ArkInstance {
             }
             _ => String::new(),
         };
-        self.caches.lock().expect("lock").pw = Some(pw.clone());
+        self.caches.lk().pw = Some(pw.clone());
         Ok(pw)
     }
 
@@ -365,7 +365,7 @@ impl ArkInstance {
             let err = js_trim(&r.err).to_string();
             if out.contains("__RCON_AUTH_FAIL__") {
                 if !retried && self.cfg.rcon_password_override.is_empty() {
-                    self.caches.lock().expect("lock").pw = None;
+                    self.caches.lk().pw = None;
                     retried = true;
                     continue;
                 }
@@ -528,7 +528,7 @@ impl ArkInstance {
     }
 
     async fn paths(&self) -> Result<Paths, String> {
-        if let Some(p) = self.caches.lock().expect("lock").paths.clone() {
+        if let Some(p) = self.caches.lk().paths.clone() {
             return Ok(p);
         }
         let md = self.map_dir();
@@ -548,7 +548,7 @@ impl ArkInstance {
             game: g("GAME"),
             backups: g("BKP"),
         };
-        self.caches.lock().expect("lock").paths = Some(paths.clone());
+        self.caches.lk().paths = Some(paths.clone());
         Ok(paths)
     }
 
@@ -644,7 +644,7 @@ impl ArkInstance {
                     .timeout(15_000),
             )
             .await?;
-        self.caches.lock().expect("lock").cfg = None;
+        self.caches.lk().cfg = None;
         Ok(json!({"ok": true, "path": path}))
     }
 
@@ -684,7 +684,7 @@ impl ArkInstance {
             .exec
             .guest_shell(&script, ShellOpts::user(&self.user).timeout(15_000))
             .await?;
-        self.caches.lock().expect("lock").cfg = None;
+        self.caches.lk().cfg = None;
         let out = if r.out.is_empty() { &r.err } else { &r.out };
         Ok(json!({"ok": r.out.contains("OK"), "output": js_trim(out), "path": path}))
     }
@@ -751,14 +751,14 @@ impl ArkInstance {
             .exec
             .guest_shell(&script, ShellOpts::user(&self.user).timeout(15_000))
             .await?;
-        self.caches.lock().expect("lock").cfg = None;
+        self.caches.lk().cfg = None;
         let out = if r.out.is_empty() { &r.err } else { &r.out };
         Ok(json!({"ok": r.out.contains("OK"), "output": js_trim(out), "platform": arg}))
     }
 
     /// Settings summary (multipliers, rules, session name), cached for 60 s.
     pub async fn config_summary(&self) -> Result<Value, String> {
-        if let Some((v, at)) = self.caches.lock().expect("lock").cfg.clone()
+        if let Some((v, at)) = self.caches.lk().cfg.clone()
             && now_ms() - at < 60_000.0
         {
             return Ok(v);
@@ -859,7 +859,7 @@ impl ArkInstance {
                 "all": Value::Object(kv),
             })
         };
-        self.caches.lock().expect("lock").cfg = Some((value.clone(), now_ms()));
+        self.caches.lk().cfg = Some((value.clone(), now_ms()));
         Ok(value)
     }
 
@@ -927,7 +927,7 @@ impl ArkInstance {
 
     async fn ensure_backup_helper(&self) -> Result<String, String> {
         let path = format!("{}/dashboard-backup.sh", self.dir);
-        let done = self.caches.lock().expect("lock").bk_helper;
+        let done = self.caches.lk().bk_helper;
         if !done {
             self.exec
                 .guest_exec(
@@ -941,7 +941,7 @@ impl ArkInstance {
                         .timeout(15_000),
                 )
                 .await?;
-            self.caches.lock().expect("lock").bk_helper = true;
+            self.caches.lk().bk_helper = true;
         }
         Ok(path)
     }
@@ -1122,7 +1122,7 @@ impl ArkInstance {
                 failed.push("serverPassword")
             }
         }
-        self.caches.lock().expect("lock").cfg = None;
+        self.caches.lk().cfg = None;
         if changed.is_empty() && failed.is_empty() {
             return Ok(json!({"ok": false, "error": "nothing to change", "changed": []}));
         }
@@ -1180,7 +1180,7 @@ impl ArkInstance {
     }
 
     async fn ensure_rate_helper(&self) -> Result<(), String> {
-        if self.caches.lock().expect("lock").rate_helper {
+        if self.caches.lk().rate_helper {
             return Ok(());
         }
         let path = format!("{}/dashboard-set-rate.sh", self.dir);
@@ -1196,7 +1196,7 @@ impl ArkInstance {
                     .timeout(15_000),
             )
             .await?;
-        self.caches.lock().expect("lock").rate_helper = true;
+        self.caches.lk().rate_helper = true;
         Ok(())
     }
 

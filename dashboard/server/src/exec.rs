@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use crate::util::Lock;
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecOut {
     pub exitcode: i32,
@@ -178,7 +180,7 @@ impl LocalExec {
         }
         let idle = v[3] + v[4];
         let total: f64 = v.iter().sum();
-        let mut last = self.last_cpu.lock().expect("cpu lock");
+        let mut last = self.last_cpu.lk();
         let prev = last.replace((idle, total));
         match prev {
             None => 0.0,
@@ -277,7 +279,7 @@ impl Exec for LocalExec {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "localhost".into());
         let now = (crate::util::now_ms() / 1000.0).floor();
-        let mut h = self.hist.lock().expect("hist lock");
+        let mut h = self.hist.lk();
         h.push(json!({"cpu": cpu, "mem": used, "maxmem": total, "netin": netin, "netout": netout, "time": now}));
         if h.len() > 44 {
             h.remove(0);
@@ -289,7 +291,7 @@ impl Exec for LocalExec {
     }
 
     async fn rrddata(&self) -> Result<Vec<Value>, String> {
-        Ok(self.hist.lock().expect("hist lock").clone())
+        Ok(self.hist.lk().clone())
     }
 
     async fn vm_power(&self, action: &str) -> Result<(), String> {
