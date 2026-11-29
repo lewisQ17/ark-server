@@ -71,3 +71,10 @@ rest would read different state. So there is no front door and no kill switch: t
   without a stack trace; `Last-Modified`/`ETag`, range requests and Express' prototype-key quirks are not reproduced.
 - Time zone abbreviations in `ExecMainStartTimestamp` are all treated as UTC.
 - `ARK_EXEC_MODE=fake` exists only in the Rust server, for tests and the replay of the in-memory VM.
+
+## ADR-009: Cleanup after the switch (audit 2026-11-29)
+Removed: `dashboard/server/tests/replay/gen-cases.js` and its output `cases.jsonl` (inputs for `app record`; recording needs the
+Node original, which is gone; the 167 requests themselves live in `app-cases/`), `backend/.env` in `dashboard/.gitignore`.
+Kept: `stubs.js`, `fake-vm.js`, `run-rust-pve.js` (the replay runs on them) and `fake.rs` (`ARK_EXEC_MODE=fake`, used by
+`tests/server.rs`). Proof after the cleanup: `cargo test` 57, clippy `-D warnings`, replay 167/167.
+Roll back to before this cleanup: commit `b4e5a76`; the Node backend: `b4e5a76^`.

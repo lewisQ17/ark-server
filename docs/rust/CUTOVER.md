@@ -1,5 +1,9 @@
 # Cutover: Node backend to the Rust server on CT120
 
+> Done: live since 2026-11-28 (`ark-dashboard-rs:b4e5a76`). On 2026-11-29 the `*.pre-rust` files and the pre-rust/Node images
+> were removed from CT120, so the roll back in step 3 no longer works as written: going back to Node means building
+> `dashboard/backend` from git (`b4e5a76^`). Kept below as the record of how the switch was done.
+
 For the person who does the live switch (the manager). Nothing in this repo has been deployed or run against a real host:
 all proof is tests plus the replay against local stubs (`docs/rust/DECISIONS.md` ADR-005). Expected downtime: about 1 minute.
 

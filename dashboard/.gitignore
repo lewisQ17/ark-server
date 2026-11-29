@@ -2,7 +2,6 @@
 .env.*
 !.env.example
 *.log
-backend/.env
 deploy/.env
 .claude/
 deploy/site.env

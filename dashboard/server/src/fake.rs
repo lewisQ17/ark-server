@@ -1,4 +1,4 @@
-//! An in-memory stand-in for the game VM: a Rust port of `rust/harness/fake-vm.js`.
+//! An in-memory stand-in for the game VM: a Rust port of `tests/replay/fake-vm.js`.
 //! It pattern-matches the shell scripts the dashboard sends and answers from a small virtual
 //! filesystem and service table, so tests and replays never execute anything. Synthetic data only.
 
