@@ -454,7 +454,8 @@ get_system_cpu() {
     echo "$prev $cur" | awk '{db=$3-$1; dt=$4-$2; if(dt>0) printf "%.0f", 100*db/dt; else print "0"}'
 }
 
-# Check if server is externally joinable (real network test, cached 15s)
+# Check if the server is ready for players, seen from this machine (cached 15s).
+# The port forward on the router is outside this test.
 check_server_queryable() {
     local map="$1"
     is_map_running "$map" || { echo "-"; return; }
@@ -484,21 +485,16 @@ check_server_queryable() {
         fi
     fi
 
-    local game_port query_port rcon_port
+    local game_port rcon_port
     game_port=$(read_conf_value "$MAPS_DIR/$map/map.conf" "GamePort" "7777")
-    query_port=$(read_conf_value "$MAPS_DIR/$map/map.conf" "QueryPort" "27015")
     rcon_port=$(read_conf_value "$MAPS_DIR/$map/map.conf" "RCONPort" "27020")
-
-    local server_ip
-    server_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [[ -z "$server_ip" ]] && { echo "?" | tee "$cache_file"; return; }
 
     local result="YES"
 
     # 1) Ports must be listening; fall back gracefully if 'ss' is unavailable
     if command -v ss &>/dev/null; then
         ss -lunp 2>/dev/null | grep -q ":${game_port} " || result="NO"
-        [[ "$result" == "YES" ]] && ss -lunp 2>/dev/null | grep -q ":${query_port} " || result="NO"
+        # QueryPort is not checked: ASA announces itself through EOS and never opens it.
         [[ "$result" == "YES" ]] && ss -tlnp 2>/dev/null | grep -q ":${rcon_port} " || result="NO"
     else
         echo "?" | tee "$cache_file"
@@ -514,9 +510,9 @@ check_server_queryable() {
         fi
     fi
 
-    # 3) TCP connect to RCON on server's network IP (proves real reachability)
+    # 3) RCON must accept a connection: the game answers, not just a leftover process
     if [[ "$result" == "YES" ]]; then
-        timeout 1 bash -c "echo >/dev/tcp/${server_ip}/${rcon_port}" 2>/dev/null || result="NO"
+        timeout 1 bash -c "echo >/dev/tcp/127.0.0.1/${rcon_port}" 2>/dev/null || result="NO"
     fi
 
     echo "$result" | tee "$cache_file"
@@ -1511,7 +1507,7 @@ start_map() {
         return 1
     fi
 
-    nice $nice_lvl "$PROTON_DIR/proton" run \
+    nice -n "$nice_lvl" "$PROTON_DIR/proton" run \
         "$SERVER_DIR/ShooterGame/Binaries/Win64/ArkAscendedServer.exe" \
         "${map_name}?listen?SessionName=${map}?AltSaveDirectoryName=${save_dir}" \
         $custom_params $nullrhi \
