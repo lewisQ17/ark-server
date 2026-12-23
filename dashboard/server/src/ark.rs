@@ -1687,7 +1687,7 @@ pub async fn create_map(
     .await?;
     let rs = exec
         .guest_shell(
-            &format!("systemctl daemon-reload; systemctl enable {svc} 2>/dev/null; command -v ufw >/dev/null && {{ ufw allow {gp}/udp; ufw allow {qp}/udp; ufw allow {rp}/tcp; }} 2>/dev/null; echo SVCOK"),
+            &format!("systemctl daemon-reload; systemctl enable {svc} 2>/dev/null; command -v ufw >/dev/null && {{ ufw allow {gp}/udp; ufw allow {qp}/udp; }} 2>/dev/null; echo SVCOK"),
             ShellOpts::default().timeout(20_000),
         )
         .await?;
