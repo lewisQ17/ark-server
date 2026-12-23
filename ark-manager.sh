@@ -29,8 +29,8 @@ RCON_SCRIPT="$SCRIPT_DIR/rcon.py"
 
 SERVER_DIR="$SCRIPT_DIR/server-files"
 STEAMCMD_DIR="$SCRIPT_DIR/steamcmd"
-# Pinned on purpose. Tested on a live server on 2026-12-23: 10-34 works but starts 5-9 s slower and
-# uses slightly more CPU when idle; 11-19 hangs before the first log line. Test before changing this.
+# Pinned on purpose. Tested on a live server on 2026-12-23: 10-34 works but brings no
+# gain (start 57-61 s against 52-56 s, same memory); 11-19 hangs before the first log line. Test before changing this.
 PROTON_VERSION="GE-Proton10-4"
 PROTON_DIR="$SCRIPT_DIR/$PROTON_VERSION"
 
