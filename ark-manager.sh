@@ -29,6 +29,8 @@ RCON_SCRIPT="$SCRIPT_DIR/rcon.py"
 
 SERVER_DIR="$SCRIPT_DIR/server-files"
 STEAMCMD_DIR="$SCRIPT_DIR/steamcmd"
+# Pinned on purpose. Tested on a live server on 2026-12-23: 10-34 works but starts 5-9 s slower and
+# uses slightly more CPU when idle; 11-19 hangs before the first log line. Test before changing this.
 PROTON_VERSION="GE-Proton10-4"
 PROTON_DIR="$SCRIPT_DIR/$PROTON_VERSION"
 
@@ -216,8 +218,14 @@ install_server() {
 
     if [[ ! -d "$PROTON_DIR/files" ]]; then
         log_info "Downloading ${BLD}$PROTON_VERSION${R}..."
-        wget -q --show-progress -O "$PROTON_DIR/$PROTON_VERSION.tar.gz" "$PROTON_URL"
-        tar -xzf "$PROTON_DIR/$PROTON_VERSION.tar.gz" -C "$PROTON_DIR" --strip-components=1
+        # Een mislukte download of half uitgepakt archief liet een map met files/ achter,
+        # waarna elke volgende install "already present" meldde. Nu falen we hard.
+        if ! wget -q --show-progress -O "$PROTON_DIR/$PROTON_VERSION.tar.gz" "$PROTON_URL" ||
+           ! tar -xzf "$PROTON_DIR/$PROTON_VERSION.tar.gz" -C "$PROTON_DIR" --strip-components=1; then
+            rm -rf "$PROTON_DIR"
+            log_err "Could not download or unpack ${BLD}$PROTON_VERSION${R}. Check network and disk space, then run install again."
+            return 1
+        fi
         rm -f "$PROTON_DIR/$PROTON_VERSION.tar.gz"
         log_ok "Proton installed."
     else
@@ -1417,6 +1425,10 @@ start_map() {
         return 0
     fi
     check_cpu_flags || return 1
+    if [[ ! -f "$PROTON_DIR/proton" ]]; then
+        log_err "${BLD}$PROTON_VERSION${R} is not installed. Run 'install' first."
+        return 1
+    fi
 
     local map_name save_dir game_port query_port rcon_port max_players
     local admin_pw server_pw custom_params cluster_id
