@@ -113,11 +113,16 @@ const BACKUP_HELPER: &str = r#"#!/bin/bash
 MD="$1"; SERVER="$2"; DISP="$3"; TAG="$4"
 SAVED="$SERVER/ShooterGame/Saved"
 BK="$MD/backups"; mkdir -p "$BK"
-SR=$(find "$SAVED" -maxdepth 3 -name '*.ark' -printf '%P\n' 2>/dev/null | head -1 | cut -d/ -f1)
-[ -z "$SR" ] && SR=SavedArks
+SD=$(sed -n 's/^SaveDir=//p' "$MD/map.conf" 2>/dev/null | tail -1 | tr -d '\r'); [ -z "$SD" ] && SD="$DISP"
+SR=""
+for c in "$SD" "SavedArks/$SD"; do
+  if [ -n "$(find "$SAVED/$c" -name '*.ark' -print -quit 2>/dev/null)" ]; then SR="$c"; break; fi
+done
+[ -z "$SR" ] && { echo "FAILED no world found for SaveDir=$SD"; exit 1; }
 TS=$(date +%Y%m%d_%H%M%S)
 F="$BK/${DISP}${TAG:+_$TAG}_$TS.tar.gz"
 tar -czf "$F" -C "$SAVED" --exclude='*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark' "$SR" 2>&1
+[ $? -gt 1 ] && { rm -f "$F"; echo "FAILED tar"; exit 1; }
 echo "OK saved=$SR size=$(du -h "$F" 2>/dev/null | cut -f1)"
 "#;
 
@@ -972,12 +977,13 @@ impl ArkInstance {
         let saved = format!("{}/server-files/ShooterGame/Saved", self.dir);
         let excl = "--exclude='*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark'";
         let script = format!(
-            "systemctl stop {svc}; sleep 2; SAVED={saved}; BK={bk}; SR=$(find \"$SAVED\" -maxdepth 3 -name '*.ark' -printf '%P\\n' 2>/dev/null | head -1 | cut -d/ -f1); [ -n \"$SR\" ] && runuser -u {user} -- tar -czf \"$BK/{disp}_pre-restore_$(date +%Y%m%d_%H%M%S).tar.gz\" -C \"$SAVED\" {excl} \"$SR\" 2>/dev/null; runuser -u {user} -- tar -xzf {arch} -C \"$SAVED\" 2>&1 | tail -2; systemctl start {svc}",
+            "systemctl stop {svc}; sleep 2; SAVED={saved}; BK={bk}; SD=$(sed -n 's/^SaveDir=//p' {md}/map.conf 2>/dev/null | tail -1 | tr -d '\\r'); [ -z \"$SD\" ] && SD={disp}; SR=; for c in \"$SD\" \"SavedArks/$SD\"; do [ -n \"$(find \"$SAVED/$c\" -name '*.ark' -print -quit 2>/dev/null)\" ] && SR=\"$c\" && break; done; [ -n \"$SR\" ] && runuser -u {user} -- tar -czf \"$BK/{disp}_pre-restore_$(date +%Y%m%d_%H%M%S).tar.gz\" -C \"$SAVED\" {excl} \"$SR\" 2>/dev/null; runuser -u {user} -- tar -xzf {arch} -C \"$SAVED\" 2>&1 | tail -2; systemctl start {svc}",
             svc = self.service,
             saved = shq(&saved),
             bk = shq(&bk),
             user = self.user,
             disp = self.display,
+            md = shq(&self.map_dir()),
             arch = shq(&format!("{bk}/{name}")),
         );
         let r = self

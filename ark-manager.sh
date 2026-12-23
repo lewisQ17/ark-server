@@ -1181,6 +1181,8 @@ Restart=on-failure
 RestartSec=30
 TimeoutStartSec=300
 TimeoutStopSec=180
+# Without this the unprivileged user may not raise priority and ServerNiceLevel is ignored.
+LimitNICE=-5
 MemoryAccounting=true
 CPUAccounting=true
 
@@ -1462,7 +1464,6 @@ start_map() {
         [[ -f "$ini" ]] || continue
         cp -f "$ini" "$config_dst/$(basename "$ini")"
     done
-    mkdir -p "$SERVER_DIR/ShooterGame/Saved/SavedArks/$save_dir"
 
     local cluster_args=""
     if [[ -n "$cluster_id" ]]; then
@@ -1745,18 +1746,76 @@ server_settings_menu() {
 #  BACKUP & RESTORE
 #═══════════════════════════════════════════════════════════════════════════════
 
+# Where a map's world really lives. ASA writes it to Saved/<SaveDir>; older layouts use
+# Saved/SavedArks/<SaveDir>. Looking only at the second one made backups of an empty folder.
+# Prints the PARENT directory of the save dir; fails when neither holds a world (.ark).
+find_save_parent() {
+    local save_dir="$1" parent
+    [[ -n "$save_dir" && "$save_dir" != *..* && "$save_dir" != /* ]] || return 1
+    for parent in "$SERVER_DIR/ShooterGame/Saved" "$SERVER_DIR/ShooterGame/Saved/SavedArks"; do
+        if [[ -n "$(find "$parent/$save_dir" -name '*.ark' -print -quit 2>/dev/null)" ]]; then
+            echo "$parent"
+            return 0
+        fi
+    done
+    return 1
+}
+
 backup_map() {
     local map="$1"
     local save_dir; save_dir=$(read_conf_value "$MAPS_DIR/$map/map.conf" "SaveDir" "$map")
-    local source="$SERVER_DIR/ShooterGame/Saved/SavedArks/$save_dir"
+    local parent
     local backup_dir="$MAPS_DIR/$map/backups"
     local backup_file="$backup_dir/${map}_$(date +%Y%m%d_%H%M%S).tar.gz"
-    [[ ! -d "$source" ]] && { log_err "No save data for '${BLD}$map${R}'."; return 1; }
+    parent=$(find_save_parent "$save_dir") || { log_err "No save data for '${BLD}$map${R}'."; return 1; }
     mkdir -p "$backup_dir"
     log_info "Backing up '${BLD}$map${R}'..."
-    tar -czf "$backup_file" -C "$SERVER_DIR/ShooterGame/Saved/SavedArks" "$save_dir"
+    # The dated autosave copies are left out: the current world plus tribes/players is enough.
+    # GNU tar exits 1 when a file changed while reading (live server); 2 is a real failure.
+    local tar_rc=0
+    tar -czf "$backup_file" -C "$parent" \
+        --exclude='*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark' "$save_dir" || tar_rc=$?
+    if (( tar_rc > 1 )); then
+        rm -f "$backup_file"
+        log_err "Backup of '${BLD}$map${R}' failed (tar status $tar_rc)."
+        return 1
+    fi
     local size; size=$(du -h "$backup_file" | cut -f1)
     log_ok "Backup: ${DIM}$backup_file${R} (${BLD}$size${R})"
+}
+
+# Unpack an archive over the live world. The current world is moved aside, never deleted,
+# and put back when unpacking fails.
+restore_archive() {
+    local archive="$1" save_dir="$2"
+    local saved="$SERVER_DIR/ShooterGame/Saved"
+    local list parent aside=""
+    [[ -n "$save_dir" && "$save_dir" != *..* && "$save_dir" != /* ]] || { log_err "Invalid SaveDir."; return 1; }
+    list=$(tar -tzf "$archive" 2>/dev/null) || { log_err "Archive is damaged — nothing changed."; return 1; }
+    grep -q '\.ark$' <<< "$list" || { log_err "Archive holds no world (.ark) — nothing changed."; return 1; }
+    # Dashboard archives of the old layout start at SavedArks/, all others at <SaveDir>/.
+    local target="$save_dir"
+    if grep -q "^SavedArks/" <<< "$list"; then
+        parent="$saved"; target="SavedArks/$save_dir"
+    else
+        parent=$(find_save_parent "$save_dir") || parent="$saved"
+    fi
+    if ! grep -qF "$target/" <<< "$list"; then
+        log_err "Archive is not a backup of '$save_dir' — nothing changed."
+        return 1
+    fi
+    if [[ -d "$parent/$target" ]]; then
+        aside="$parent/$target.before-restore-$(date +%Y%m%d_%H%M%S)"
+        mv "$parent/$target" "$aside" || return 1
+    fi
+    if ! tar -xzf "$archive" -C "$parent"; then
+        log_err "Restore failed — putting the previous world back."
+        rm -rf "${parent:?}/$target"
+        [[ -n "$aside" ]] && mv "$aside" "$parent/$target"
+        return 1
+    fi
+    [[ -n "$aside" ]] && log_info "Previous world kept in ${DIM}$aside${R}"
+    return 0
 }
 
 restore_map() {
@@ -1785,9 +1844,7 @@ restore_map() {
     local save_dir; save_dir=$(read_conf_value "$MAPS_DIR/$map/map.conf" "SaveDir" "$map")
     if confirm "Overwrite current save data for '${BLD}$map${R}'?"; then
         log_info "Restoring backup..."
-        rm -rf "$SERVER_DIR/ShooterGame/Saved/SavedArks/$save_dir"
-        tar -xzf "${backups[$((choice-1))]}" -C "$SERVER_DIR/ShooterGame/Saved/SavedArks"
-        log_ok "Backup restored!"
+        restore_archive "${backups[$((choice-1))]}" "$save_dir" && log_ok "Backup restored!"
     fi
     sleep 1
 }
@@ -1844,7 +1901,7 @@ browse_files() {
         read -r choice
         case "$choice" in
             1) echo ""; ls -la "$MAPS_DIR/$map/" 2>/dev/null; press_enter ;;
-            2) ls -la "$SERVER_DIR/ShooterGame/Saved/SavedArks/$(read_conf_value "$MAPS_DIR/$map/map.conf" "SaveDir" "$map")/" 2>/dev/null; press_enter ;;
+            2) local sd; sd=$(read_conf_value "$MAPS_DIR/$map/map.conf" "SaveDir" "$map"); ls -laR "$(find_save_parent "$sd")/$sd/" 2>/dev/null; press_enter ;;
             3) ls -la "$MAPS_DIR/$map/backups/" 2>/dev/null; press_enter ;;
             4) ls -la "$SERVER_DIR/" 2>/dev/null; press_enter ;;
             5) log_info "Shell at: ${BLD}$MAPS_DIR/$map/${R}"; cd "$MAPS_DIR/$map" && exec bash ;;
