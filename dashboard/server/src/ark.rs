@@ -1543,7 +1543,7 @@ pub async fn create_map(
         }
         ports[i] = v as i64;
     }
-    let [gp, qp, rp, _mp] = ports;
+    let [gp, qp, _rp, _mp] = ports;
     let u = cfg.user.clone();
     let md = format!("{dir}/maps/{display}");
     let sess_src = match o.get("sessionName") {
