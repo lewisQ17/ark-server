@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ARK Server Manager</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='%230A0C10'/><path d='M4 19 12 4l8 15M8.4 14.5h7.2' stroke='%23FF7A2E' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><clipPath id='k'><rect width='100' height='100' rx='22.4'/></clipPath><g clip-path='url(%23k)'><rect width='100' height='100' fill='%2322331d'/><path fill='%237fe04a' fill-rule='evenodd' transform='translate(2.2,2.4)' d='M50,90C40,90 34,82 36,72C37,67 36,64 32,60C22,52 15,40 11,22C25,27 35,35 41,47C42,34 44,22 50,8C56,22 58,34 59,47C65,35 75,27 89,22C85,40 78,52 68,60C64,64 63,67 64,72C66,82 60,90 50,90Z'/><path fill='%23efe4c6' fill-rule='evenodd' d='M50,90C40,90 34,82 36,72C37,67 36,64 32,60C22,52 15,40 11,22C25,27 35,35 41,47C42,34 44,22 50,8C56,22 58,34 59,47C65,35 75,27 89,22C85,40 78,52 68,60C64,64 63,67 64,72C66,82 60,90 50,90Z'/></g></svg>">
 <style>
   /* Hide the design template until the app mounts; show a clean loader meanwhile. */
   x-dc{display:none!important}
