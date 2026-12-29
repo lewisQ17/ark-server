@@ -93,8 +93,8 @@ Then `/api/state`: `host` is not null (name, cpus, memory, disk), every world ha
 not `unknown`), `hist` fills up over the next cycles. Open the dashboard in the browser (Authentik + Traefik): worlds, graphs,
 console (one click on a console or backups tab is one guest-exec: do it once, not in a loop). If maps are created or deleted
 via the UI with `UNIFI_*` set, the answer carries `"forward":{"ok":true,...}`.
-If PVE-B is down (VM 1050 unreachable) `connected` stays true but `host` is null and worlds show `unknown`: that is the
-outage behaviour of the Node backend too; it recovers by itself.
+If PVE-B is down (VM 1050 unreachable) `connected` is false with the reason in `error`, `updatedAt` stays at the last real
+measurement and the page shows its age. That is an outage, not a failed switch; it recovers by itself.
 
 ## 3. Roll back (about 30 seconds)
 
@@ -102,7 +102,8 @@ outage behaviour of the Node backend too; it recovers by itself.
 ssh pve "pct exec 120 -- sh -c 'cd /opt/ark-dashboard && cp -p docker-compose.pre-rust.yml docker-compose.yml && cp -p deploy/.env.pre-rust deploy/.env && docker compose up -d --no-build --force-recreate ark-dashboard'"
 ```
 This brings back `ark-front:20261117` (image still present; also tagged `ark-dashboard:pre-rust-20261128`). Roll back when: the
-container does not become healthy within a minute, `connected` is false for more than two poll cycles while the VM is up, worlds show
+container does not become healthy within a minute, `connected` is false for more than two poll cycles while Proxmox answers and the
+VM is up (an unreachable Proxmox host also gives false and is no reason to roll back), worlds show
 `unknown` while the Node backend showed them correctly, or buttons answer 403/401 and fixing `ALLOWED_ORIGINS`/`DASH_*` does not help
 in a few minutes.
 

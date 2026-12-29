@@ -234,7 +234,10 @@ struct DeadRcon(FakeVm, AtomicUsize);
 #[async_trait]
 impl Exec for DeadRcon {
     async fn guest_shell(&self, script: &str, opts: ShellOpts) -> Result<ExecOut, String> {
-        let list = opts.input.as_deref().is_some_and(|i| i.ends_with("ListPlayers"));
+        let list = opts
+            .input
+            .as_deref()
+            .is_some_and(|i| i.ends_with("ListPlayers"));
         let out = |exitcode, err: &str| ExecOut {
             exitcode,
             out: String::new(),
@@ -286,16 +289,39 @@ async fn leak_guard_leaves_a_world_alone_while_rcon_does_not_answer() {
     .await
     .expect("exec");
     st.sync_maps().await;
+    let restarted = |entries: &[Value]| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|e| {
+                e["action"]
+                    .as_str()
+                    .expect("action")
+                    .starts_with("auto save+restart")
+            })
+            .map(|e| e["target"].as_str().expect("target").to_string())
+            .collect()
+    };
+    let mut said = 0;
     for mode in 1..=3 {
         vm.1.store(mode, SeqCst);
         st.refresh().await;
-        assert!(audit().await.is_empty(), "restarted with RCON mode {mode}");
+        let entries = audit().await;
+        assert!(
+            restarted(&entries).is_empty(),
+            "restarted with RCON mode {mode}: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e["target"] == "Ragnarok"),
+            "nothing said: {entries:?}"
+        );
+        // said once per world, not every round
+        assert!(mode == 1 || entries.len() == said, "{entries:?}");
+        said = entries.len();
     }
     vm.1.store(0, SeqCst);
     st.refresh().await;
     let entries = audit().await;
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert_eq!(entries[0]["target"], "Ragnarok");
+    assert_eq!(restarted(&entries), ["Ragnarok"], "{entries:?}");
 }
 
 #[tokio::test]

@@ -611,17 +611,35 @@ impl AppState {
         }
         let Some(live) = ram_live_gb else { return };
         if live < g.ram_gb
-            || players != Some(0)
+            || players.is_some_and(|n| n > 0)
             || svc_uptime_s == 0.0
             || svc_uptime_s < g.min_uptime_h * 3600.0
         {
             return;
         }
-        let last = self.with(|i| i.guard.get(id).copied()).unwrap_or(0.0);
+        // An unread player list is no proof of an empty world: never restart on it, but say so once per cooldown.
+        let key = match players {
+            Some(_) => id.to_string(),
+            None => format!("{id}:unread"),
+        };
+        let last = self.with(|i| i.guard.get(&key).copied()).unwrap_or(0.0);
         if now_ms() - last < g.cooldown_h * 3600e3 {
             return;
         }
-        self.with(|i| i.guard.insert(id.to_string(), now_ms()));
+        self.with(|i| i.guard.insert(key, now_ms()));
+        if players.is_none() {
+            self.log_audit(
+                "leak-guard",
+                &format!(
+                    "RAM {} GB \u{2265} {} GB, not restarted: RCON gives no player list",
+                    crate::util::num_str(live),
+                    crate::util::num_str(g.ram_gb)
+                ),
+                &ark.name,
+                true,
+            );
+            return;
+        }
         self.log_audit(
             "leak-guard",
             &format!(

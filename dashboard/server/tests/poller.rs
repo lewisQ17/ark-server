@@ -172,7 +172,11 @@ async fn a_slow_round_holds_the_viewer_at_most_2500_ms_and_keeps_the_real_time()
     let v = state(&st, false).await;
     assert_eq!(t.elapsed().as_millis(), 2500);
     assert_eq!(v["updatedAt"], before);
-    assert!(v["ageMs"].as_u64().expect("ageMs") >= 200_000, "{}", v["ageMs"]);
+    assert!(
+        v["ageMs"].as_u64().expect("ageMs") >= 200_000,
+        "{}",
+        v["ageMs"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -243,7 +247,11 @@ async fn a_button_does_not_wait_and_speeds_up_the_poller() {
         .await
         .expect("response");
     assert_eq!(r.status(), 200);
-    assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        t.elapsed()
+    );
     p.slow.store(false, SeqCst);
     sleep(Duration::from_secs(60)).await;
     // one slow round of 20 s, then every 6 s for the rest of the watched minute
