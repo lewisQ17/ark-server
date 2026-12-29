@@ -32,9 +32,14 @@ fi
 # shellcheck source=/dev/null
 . "$SITE_ENV"
 
-for v in PVE_HOST PVE_NODE PVE_VMID ARK_SERVICE PVE_PW_KEY; do
+for v in PVE_HOST PVE_NODE PVE_VMID PVE_USER ARK_SERVICE PVE_PW_KEY; do
   [ -n "${!v:-}" ] || { echo "error: $v is empty in $SITE_ENV" >&2; exit 1; }
 done
+
+# The password below ends up on the Docker host. A leak there must cost you one game VM, not the whole Proxmox cluster.
+case "$PVE_USER" in
+  root@*) echo "error: PVE_USER=$PVE_USER in $SITE_ENV. Create a user that may only touch VM $PVE_VMID (see site.env.example)." >&2; exit 1 ;;
+esac
 
 # The backend pins the PVE certificate and fails closed without it, so catch that
 # here instead of after a deploy that cannot start.
@@ -86,7 +91,7 @@ PVE_HOST=${PVE_HOST}
 PVE_PORT=${PVE_PORT:-8006}
 PVE_NODE=${PVE_NODE}
 PVE_VMID=${PVE_VMID}
-PVE_USER=${PVE_USER:-root@pam}
+PVE_USER=${PVE_USER}
 PVE_PASSWORD=${PVE_PW}
 PVE_TLS_FINGERPRINT=${PVE_TLS_FINGERPRINT:-}
 PVE_TLS_INSECURE=${PVE_TLS_INSECURE:-}
