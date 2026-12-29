@@ -1420,6 +1420,7 @@ start_map() {
     local map="$1"
     local conf="$MAPS_DIR/$map/map.conf"
     [[ ! -f "$conf" ]] && { log_err "Map '$map' not found."; return 1; }
+    rm -f "$MAPS_DIR/$map/.hold"   # wanted up again: the health check may heal it
     if is_map_running "$map"; then
         log_warn "Map '${BLD}$map${R}' is already running."
         return 0
@@ -1536,6 +1537,9 @@ stop_map() {
     local map="$1"
     local conf="$MAPS_DIR/$map/map.conf"
     [[ ! -f "$conf" ]] && { log_err "Map '$map' not found."; return 1; }
+    # Down on purpose: the health check leaves this map alone until the next start. systemd calls this function too
+    # (ExecStop, also after a crash) and then sets SERVICE_RESULT; that is nobody's decision.
+    [[ -n "${SERVICE_RESULT:-}" ]] || echo stop > "$MAPS_DIR/$map/.hold"
     if ! is_map_running "$map"; then
         log_warn "Map '${BLD}$map${R}' is not running."
         return 0
@@ -2091,10 +2095,14 @@ for map_dir in "\$MAPS_DIR"/*/; do
     [[ -f "\$conf" ]] || continue
     service_name="ark-\${map,,}.service"
     systemctl is-enabled "\$service_name" &>/dev/null || continue
-    if ! systemctl is-active "\$service_name" &>/dev/null; then
-        echo "\$(date '+%Y-%m-%d %H:%M:%S') [HEAL] \$map down, restarting..." >> "\$LOG"
-        systemctl restart "\$service_name" 2>/dev/null || true
+    case "\$(systemctl is-active "\$service_name" 2>/dev/null)" in active|activating|deactivating|reloading) continue ;; esac
+    # Down on purpose? Stopped by hand: until the next start. An update or restore gets two hours.
+    hold="\$map_dir/.hold"
+    if [[ -f "\$hold" ]]; then
+        [[ "\$(head -c 4 "\$hold")" == stop || -n "\$(find "\$hold" -mmin -120)" ]] && continue
     fi
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') [HEAL] \$map down, restarting..." >> "\$LOG"
+    systemctl restart "\$service_name" 2>/dev/null || true
 done
 HCEOF
     then

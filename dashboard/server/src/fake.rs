@@ -369,7 +369,7 @@ impl FakeVm {
         }
         if let Some(c) = re(
             &R_SVC,
-            r#"^systemctl (start|stop|restart) (\S+) 2>&1; echo "exit=\$\?""#,
+            r#"^(?:runuser -u \S+ -- sh -c .*\.hold.* 2>/dev/null; )?systemctl (start|stop|restart) (\S+) 2>&1; echo "exit=\$\?""#,
         )
         .captures(script)
         {
@@ -563,6 +563,17 @@ impl FakeVm {
                 out.push_str(&format!("{n}|{sz}|{when}\n"));
             }
             return ok(out);
+        }
+        if script.starts_with("runuser -u ") && script.contains("dashboard-restore.sh' check") {
+            let damaged = s
+                .files
+                .iter()
+                .any(|(p, body)| script.contains(p.as_str()) && body.starts_with("#damaged"));
+            return ok(if damaged {
+                "FAILED snapshot is damaged, nothing changed\n"
+            } else {
+                "OK\n"
+            });
         }
         if script.starts_with("runuser -u ") && script.contains("dashboard-backup.sh") {
             if let Some(c) = re(

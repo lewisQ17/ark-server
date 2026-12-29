@@ -23,6 +23,8 @@ jobs:
         run: bash -n ark-manager.sh && bash -n install.sh && bash -n healthcheck.sh && bash -n dashboard/deploy/deploy.sh
       - name: Backup and restore
         run: bash tests/backup-restore.sh
+      - name: Health check
+        run: bash tests/healthcheck.sh
   secrets:
     runs-on: ubuntu-latest
     steps:

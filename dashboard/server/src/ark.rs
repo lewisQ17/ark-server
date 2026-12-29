@@ -123,7 +123,48 @@ TS=$(date +%Y%m%d_%H%M%S)
 F="$BK/${DISP}${TAG:+_$TAG}_$TS.tar.gz"
 tar -czf "$F" -C "$SAVED" --exclude='*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark' "$SR" 2>&1
 [ $? -gt 1 ] && { rm -f "$F"; echo "FAILED tar"; exit 1; }
+# Scheduled snapshots: keep the newest 14. Snapshots made by hand and the copies before a restore are never removed here.
+[ "$TAG" = scheduled ] && ls -1 "$BK/${DISP}_scheduled_"*.tar.gz 2>/dev/null | sort -r | tail -n +15 | while IFS= read -r o; do rm -f -- "$o"; done
 echo "OK saved=$SR size=$(du -h "$F" 2>/dev/null | cut -f1)"
+"#;
+
+/// Same rules as `restore_archive` in ark-manager.sh: refuse before anything changes, and put the world back when
+/// unpacking fails. `check` runs while the server is still up, `apply` once it is down.
+const RESTORE_HELPER: &str = r#"#!/bin/bash
+# usage: dashboard-restore.sh <check|apply> <MAPDIR> <SERVERDIR> <DISPLAY> <ARCHIVE>
+MODE="$1"; MD="$2"; SAVED="$3/ShooterGame/Saved"; DISP="$4"; ARCH="$5"
+say() { [ "$MODE" = apply ] && echo "$1" > "$MD/.last-restore"; echo "$1"; }
+fail() { say "FAILED $1"; exit 1; }
+has() { [ -n "$(find "$1" -name '*.ark' -print -quit 2>/dev/null)" ]; }
+[ "$MODE" = apply ] && echo BUSY > "$MD/.last-restore"
+SD=$(sed -n 's/^SaveDir=//p' "$MD/map.conf" 2>/dev/null | tail -1 | tr -d '\r'); [ -z "$SD" ] && SD="$DISP"
+case "$SD" in *..*|/*) fail "unsafe SaveDir, nothing changed";; esac
+LIST=$(tar -tzf "$ARCH" 2>/dev/null) || fail "snapshot is damaged, nothing changed"
+grep -q '\.ark$' <<< "$LIST" || fail "snapshot holds no world, nothing changed"
+P="$SAVED"; T="$SD"
+if grep -q '^SavedArks/' <<< "$LIST"; then T="SavedArks/$SD"
+elif ! has "$SAVED/$SD" && has "$SAVED/SavedArks/$SD"; then P="$SAVED/SavedArks"; fi
+case $'\n'"$LIST" in *$'\n'"$T/"*) ;; *) fail "snapshot is not of $SD, nothing changed";; esac
+[ "$MODE" = check ] && { echo OK; exit 0; }
+NOW="$P/$T"; OLD="$NOW.before-restore"; mkdir -p "$P" "$MD/backups"
+if has "$NOW"; then
+  while F="$MD/backups/${DISP}_pre-restore_$(date +%Y%m%d_%H%M%S).tar.gz"; [ -e "$F" ]; do sleep 1; done   # never over an older one
+  tar -czf "$F" -C "$P" --exclude='*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark' "$T" 2>&1
+  [ $? -gt 1 ] && { rm -f "$F"; fail "no room for a safety copy, nothing changed"; }
+fi
+if [ -d "$NOW" ]; then
+  rm -rf "$OLD"; mv "$NOW" "$OLD" || fail "world folder cannot be moved, nothing changed"
+fi
+if ! tar -xzf "$ARCH" -C "$P" 2>&1; then
+  rm -rf "${NOW:?}"; [ -d "$OLD" ] && mv "$OLD" "$NOW"
+  fail "unpacking failed, the previous world is back"
+fi
+if [ -d "$OLD" ]; then
+  # ARK's own dated autosaves are not in a snapshot: keep the ones that were there.
+  (cd "$OLD" && find . -name '*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark' -exec sh -c 'for f; do [ -e "$0/$f" ] || { mkdir -p "$0/${f%/*}" && mv "$f" "$0/$f"; }; done' "$NOW" {} +)
+  rm -rf "$OLD"
+fi
+say "OK restored ${ARCH##*/}"
 "#;
 
 const RATE_HELPER: &str = r#"#!/bin/bash
@@ -419,14 +460,33 @@ impl ArkInstance {
         })
     }
 
+    /// Shell command that marks this world as down on purpose. Both health checks then leave it alone; every start
+    /// (`start_map`) removes the mark. Written as the server user, never as root.
+    fn hold(&self, why: &str) -> String {
+        let write = format!("echo {why} > {}", shq(&format!("{}/.hold", self.map_dir())));
+        format!(
+            "runuser -u {} -- sh -c {} 2>/dev/null; ",
+            self.user,
+            shq(&write)
+        )
+    }
+
     pub async fn service_action(&self, action: &str) -> Result<Value, String> {
         if !["start", "stop", "restart"].contains(&action) {
             return Err("bad action".into());
         }
+        let hold = if action == "stop" {
+            self.hold("stop")
+        } else {
+            String::new()
+        };
         let r = self
             .exec
             .guest_shell(
-                &format!("systemctl {action} {} 2>&1; echo \"exit=$?\"", self.service),
+                &format!(
+                    "{hold}systemctl {action} {} 2>&1; echo \"exit=$?\"",
+                    self.service
+                ),
                 ShellOpts::default(),
             )
             .await?;
@@ -919,7 +979,8 @@ impl ArkInstance {
             .await;
         let _ = self.rcon("SaveWorld").await;
         let script = format!(
-            "systemctl stop {s}; runuser -u {u} -- bash -lc 'cd {d} && ./ark-manager.sh update' ; systemctl start {s}",
+            "{hold}systemctl stop {s}; runuser -u {u} -- bash -lc 'cd {d} && ./ark-manager.sh update' ; systemctl start {s}",
+            hold = self.hold("update"),
             s = self.service,
             u = self.user,
             d = shq(&self.dir)
@@ -937,29 +998,35 @@ impl ArkInstance {
         Ok(json!({"ok": r.out.contains("STARTED"), "output": js_trim(&r.out)}))
     }
 
-    async fn ensure_backup_helper(&self) -> Result<String, String> {
-        let path = format!("{}/dashboard-backup.sh", self.dir);
+    /// Writes the two helper scripts into the VM, once per dashboard start. Returns their paths (backup, restore).
+    async fn ensure_backup_helper(&self) -> Result<(String, String), String> {
+        let paths = (
+            format!("{}/dashboard-backup.sh", self.dir),
+            format!("{}/dashboard-restore.sh", self.dir),
+        );
         let done = self.caches.lk().bk_helper;
         if !done {
-            self.exec
-                .guest_exec(
-                    &[
-                        "/bin/sh",
-                        "-c",
-                        &format!("cat > {} && chmod +x {}", shq(&path), shq(&path)),
-                    ],
-                    ShellOpts::user(&self.user)
-                        .input(ascii_safe(BACKUP_HELPER))
-                        .timeout(15_000),
-                )
-                .await?;
+            for (path, body) in [(&paths.0, BACKUP_HELPER), (&paths.1, RESTORE_HELPER)] {
+                self.exec
+                    .guest_exec(
+                        &[
+                            "/bin/sh",
+                            "-c",
+                            &format!("cat > {} && chmod +x {}", shq(path), shq(path)),
+                        ],
+                        ShellOpts::user(&self.user)
+                            .input(ascii_safe(body))
+                            .timeout(15_000),
+                    )
+                    .await?;
+            }
             self.caches.lk().bk_helper = true;
         }
-        Ok(path)
+        Ok(paths)
     }
 
     pub async fn create_backup(&self) -> Result<Value, String> {
-        let helper = self.ensure_backup_helper().await?;
+        let (helper, _) = self.ensure_backup_helper().await?;
         let script = format!(
             "runuser -u {} -- bash {} {} {} {} 2>&1 | tail -3",
             self.user,
@@ -980,18 +1047,41 @@ impl ArkInstance {
         if !valid_snapshot(name) {
             return Ok(json!({"ok": false, "error": "invalid snapshot name"}));
         }
-        let bk = format!("{}/backups", self.map_dir());
-        let saved = format!("{}/server-files/ShooterGame/Saved", self.dir);
-        let excl = "--exclude='*_[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]_*.ark'";
+        let (_, helper) = self.ensure_backup_helper().await?;
+        let run = |mode: &str| {
+            format!(
+                "runuser -u {} -- bash {} {mode} {} {} {} {}",
+                self.user,
+                shq(&helper),
+                shq(&self.map_dir()),
+                shq(&format!("{}/server-files", self.dir)),
+                shq(&self.display),
+                shq(&format!("{}/backups/{name}", self.map_dir())),
+            )
+        };
+        // Look at the snapshot first, while the server is still up: a damaged one must not cost anyone their session.
+        let c = self
+            .exec
+            .guest_shell(
+                &format!("{} 2>&1 | tail -1", run("check")),
+                ShellOpts::default().timeout(60_000),
+            )
+            .await?;
+        let seen = js_trim(&c.out);
+        if seen != "OK" {
+            let why = seen.strip_prefix("FAILED ").unwrap_or(seen);
+            let why = if why.is_empty() {
+                "snapshot could not be checked, nothing changed"
+            } else {
+                why
+            };
+            return Ok(json!({"ok": false, "error": why}));
+        }
         let script = format!(
-            "systemctl stop {svc}; sleep 2; SAVED={saved}; BK={bk}; SD=$(sed -n 's/^SaveDir=//p' {md}/map.conf 2>/dev/null | tail -1 | tr -d '\\r'); [ -z \"$SD\" ] && SD={disp}; SR=; for c in \"$SD\" \"SavedArks/$SD\"; do [ -n \"$(find \"$SAVED/$c\" -name '*.ark' -print -quit 2>/dev/null)\" ] && SR=\"$c\" && break; done; [ -n \"$SR\" ] && runuser -u {user} -- tar -czf \"$BK/{disp}_pre-restore_$(date +%Y%m%d_%H%M%S).tar.gz\" -C \"$SAVED\" {excl} \"$SR\" 2>/dev/null; runuser -u {user} -- tar -xzf {arch} -C \"$SAVED\" 2>&1 | tail -2; systemctl start {svc}",
+            "{hold}systemctl stop {svc}; sleep 2; {apply}; systemctl start {svc}",
+            hold = self.hold("restore"),
             svc = self.service,
-            saved = shq(&saved),
-            bk = shq(&bk),
-            user = self.user,
-            disp = self.display,
-            md = shq(&self.map_dir()),
-            arch = shq(&format!("{bk}/{name}")),
+            apply = run("apply"),
         );
         let r = self
             .exec
@@ -1011,18 +1101,27 @@ impl ArkInstance {
         if backups.is_empty() {
             return Ok(json!({"ok": true, "backups": []}));
         }
+        // A schedule from before an update still runs the old helper; opening this page refreshes it.
+        let _ = self.ensure_backup_helper().await;
         let b = shq(&backups);
         let script = format!(
-            "ls -1t {b} 2>/dev/null | head -40 | while read f; do sz=$(du -h {b}/\"$f\" 2>/dev/null | cut -f1); ts=$(stat -c %y {b}/\"$f\" 2>/dev/null | cut -d. -f1); echo \"$f|$sz|$ts\"; done"
+            "ls -1t {b} 2>/dev/null | head -40 | while read f; do sz=$(du -h {b}/\"$f\" 2>/dev/null | cut -f1); ts=$(stat -c %y {b}/\"$f\" 2>/dev/null | cut -d. -f1); echo \"$f|$sz|$ts\"; done; echo \"#restore|$(head -c 200 {} 2>/dev/null)\"",
+            shq(&format!("{}/.last-restore", self.map_dir()))
         );
         let r = self
             .exec
             .guest_shell(&script, ShellOpts::user(&self.user))
             .await?;
+        let restore = r
+            .out
+            .split('\n')
+            .find_map(|l| l.strip_prefix("#restore|"))
+            .unwrap_or("")
+            .to_string();
         let list: Vec<Value> = r
             .out
             .split('\n')
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|l| {
                 let mut p = l.split('|');
                 let name = p.next().unwrap_or("");
@@ -1041,7 +1140,7 @@ impl ArkInstance {
                 json!({"name": name, "size": size, "when": when, "trigger": trigger})
             })
             .collect();
-        Ok(json!({"ok": true, "dir": backups, "backups": list}))
+        Ok(json!({"ok": true, "dir": backups, "backups": list, "restore": restore}))
     }
 
     pub async fn delete_backup(&self, name: &str) -> Result<Value, String> {
@@ -1342,7 +1441,7 @@ impl ArkInstance {
                 }
             }
         } else if tt == "backup" {
-            let helper = self.ensure_backup_helper().await?;
+            let (helper, _) = self.ensure_backup_helper().await?;
             lines.push(format!(
                 "{} bash {helper} {md} {dir}/server-files {} scheduled",
                 js_trim(&cron_s),

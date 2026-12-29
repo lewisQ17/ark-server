@@ -525,7 +525,14 @@ class Component extends DCLogic {
   createBackup(){ this.toast('Creating snapshot…','#37D3C3'); api('/api/backups/'+this.state.sel+'/create',{method:'POST',body:'{}'}).then(r=>{ this.toast(r.ok?'Snapshot created':'Snapshot failed', r.ok?'#37D67A':'#FF5B5B'); setTimeout(()=>this.loadBackups(),1200); }).catch(e=>this.toast('Snapshot error: '+e,'#FF5B5B')); }
   restoreBackup(name){ if(!name) return;
     this.toast('Restoring — server saves, stops, restores & restarts','#FFB23E');
-    api('/api/backups/'+this.state.sel+'/restore',{method:'POST',body:JSON.stringify({name})}).then(r=>{ this.toast(r.ok?'Restore started · watch the console':'Restore failed: '+(r.error||''), r.ok?'#37D67A':'#FF5B5B'); setTimeout(()=>this.refreshState(),2500); }).catch(e=>this.toast('Restore error: '+e,'#FF5B5B')); }
+    api('/api/backups/'+this.state.sel+'/restore',{method:'POST',body:JSON.stringify({name})}).then(r=>{ this.toast(r.ok?'Restore started · watch the console':'Restore failed: '+(r.error||''), r.ok?'#37D67A':'#FF5B5B'); setTimeout(()=>this.refreshState(),2500); if(r.ok) this.watchRestore(this.state.sel,120); }).catch(e=>this.toast('Restore error: '+e,'#FF5B5B')); }
+  // The restore goes on inside the VM: ask how it ended (every 5 s, at most 10 minutes).
+  watchRestore(id,left){ setTimeout(()=>{ const again=()=>{ if(left>0) this.watchRestore(id,left-1); };
+    api('/api/backups/'+id).then(r=>{ const o=(r&&r.restore)||'';
+      if(o.indexOf('OK')===0) this.notify('World restored · server starting','#37D67A');
+      else if(o.indexOf('FAILED ')===0) this.notify('Restore failed: '+o.slice(7)+' · server starting','#FF5B5B');
+      else return again();
+      if(this.state.sel===id) this.loadBackups(); }).catch(again); },5000); }
 
   // ---- destructive-confirm modal (backups + worlds) ----
   askDeleteBackup(name){ if(!name) return; this.setState({confirmDelete:{kind:'backup', name, busy:false, error:null}}); }
@@ -966,7 +973,7 @@ class Component extends DCLogic {
       hasAutoBackup:(s.schedule||[]).some(j=>j.type==='backup'),
       autoBackupState:(s.schedule||[]).some(j=>j.type==='backup') ? 'On' : 'Off',
       autoBackupColor:(s.schedule||[]).some(j=>j.type==='backup') ? 'var(--amber)' : 'var(--green)',
-      autoBackupNote:(s.schedule||[]).some(j=>j.type==='backup') ? 'A scheduled backup is running — turn it off below to stop automatic snapshots.' : 'No scheduled auto-backup. Snapshots are only created when you click Snapshot, or automatically as a one-off safety copy just before a Restore (shown as “Auto · pre-restore”).',
+      autoBackupNote:(s.schedule||[]).some(j=>j.type==='backup') ? 'A scheduled backup is running and keeps its newest 14 snapshots — turn it off below to stop automatic snapshots.' : 'No scheduled auto-backup. Snapshots are only created when you click Snapshot, or automatically as a one-off safety copy just before a Restore (shown as “Auto · pre-restore”).',
       // --- world delete + edit (instance header) ---
       delSelWorld:()=>this.askDeleteWorld(selectedInst.name),
       openEditWorld:()=>this.openEditWorld(),

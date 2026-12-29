@@ -684,3 +684,54 @@ async fn removing_a_map_rewrites_maps_conf_as_the_game_user() {
         "{script}"
     );
 }
+
+#[tokio::test]
+async fn a_damaged_snapshot_never_stops_the_server_and_a_good_one_marks_the_world_as_down_on_purpose()
+ {
+    let rec = Arc::new(Recorder(FakeVm::new(false), Default::default()));
+    let md = format!("{}/maps/TheIsland", ark_dashboard::fake::DIR);
+    let bad = format!("{md}/backups/TheIsland_20260103_100000.tar.gz");
+    rec.guest_exec(
+        &["/bin/sh", "-c", &format!("cat > '{bad}'")],
+        ShellOpts::default().input("#damaged"),
+    )
+    .await
+    .expect("file");
+    let st = AppState::new(cfg(&[]), rec.clone());
+    st.sync_maps().await;
+    let a = basic("admin", "pw");
+    let restore = async |name: &str| {
+        rec.1.lock().expect("log").clear();
+        let body = serde_json::json!({"name": name}).to_string();
+        let (_, b) = call(
+            &st,
+            "POST",
+            "/api/backups/theisland/restore",
+            Some(&a),
+            Some(&body),
+        )
+        .await;
+        (
+            serde_json::from_str::<Value>(&b).expect("json"),
+            rec.1.lock().expect("log").join("\n"),
+        )
+    };
+    let (v, ran) = restore("TheIsland_20260103_100000.tar.gz").await;
+    assert_eq!(
+        v,
+        serde_json::json!({"ok": false, "error": "snapshot is damaged, nothing changed"})
+    );
+    assert!(!ran.contains("systemctl stop"), "{ran}");
+
+    let (v, ran) = restore("TheIsland_20260101_100000.tar.gz").await;
+    assert_eq!(v["ok"], true, "{v}");
+    let at = |what: &str| {
+        ran.find(what)
+            .unwrap_or_else(|| panic!("{what} missing: {ran}"))
+    };
+    assert!(at("dashboard-restore.sh' check") < at("/.hold"), "{ran}");
+    assert!(
+        at("/.hold") < at("systemctl stop") && at("systemctl stop") < at("systemctl start"),
+        "{ran}"
+    );
+}
