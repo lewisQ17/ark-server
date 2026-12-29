@@ -45,6 +45,8 @@ type Hist = (Vec<f64>, Vec<f64>, Vec<Instant>);
 
 struct Cache {
     updated_at: f64,
+    /// The same moment on the monotonic clock, for `ageMs`.
+    updated: Option<Instant>,
     connected: bool,
     error: Option<String>,
     host: Option<Map<String, Value>>,
@@ -102,6 +104,7 @@ impl AppState {
                 discovered: Vec::new(),
                 cache: Cache {
                     updated_at: 0.0,
+                    updated: None,
                     connected: false,
                     error: None,
                     host: None,
@@ -216,9 +219,8 @@ impl AppState {
         Duration::from_millis(self.cfg.poll_interval_ms)
     }
 
-    /// Someone is looking: poll fast again. If the figures are old, wait briefly for a new round.
-    async fn viewer(&self) {
-        let mut done = self.rounds.subscribe();
+    /// Someone is looking: poll fast again. True when the figures are old.
+    fn mark_seen(&self) -> bool {
         let wait = self.with(|i| {
             let now = Instant::now();
             let quiet = i.seen.replace(now).is_none_or(|t| now - t > WATCHED);
@@ -228,7 +230,13 @@ impl AppState {
             })
         });
         self.wake.notify_one();
-        if wait {
+        wait
+    }
+
+    /// [`Self::mark_seen`], and if the figures are old, wait briefly for a new round.
+    async fn viewer(&self) {
+        let mut done = self.rounds.subscribe();
+        if self.mark_seen() {
             let _ = tokio::time::timeout(FRESH_WAIT, done.changed()).await;
         }
     }
@@ -254,7 +262,9 @@ impl AppState {
 
     /// One poll cycle: host metrics, every world's status, players, config summary and the leak guard.
     pub async fn refresh(&self) {
-        let status_cur = self.exec.vm_status().await.ok();
+        let status = self.exec.vm_status().await;
+        let unreachable = status.as_ref().err().cloned();
+        let status_cur = status.ok();
         // A VM that Proxmox reports as stopped is normal: no guest calls, no old metrics.
         let off = status_cur
             .as_ref()
@@ -414,15 +424,17 @@ impl AppState {
                 ark.config_summary().await.unwrap_or(Value::Null)
             };
             let mut players: Vec<Value> = Vec::new();
+            // false while RCON gives no answer: an unread list is not an empty world
+            let mut players_read = false;
             if st.dash == "running" {
-                players = ark
-                    .players()
-                    .await
-                    .unwrap_or_else(|_| json!({"players": []}))
-                    .get("players")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                if let Ok(list) = ark.players().await {
+                    players_read = truthy(list.get("ok"));
+                    players = list
+                        .get("players")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                }
                 let lg = ark
                     .log_tail("150")
                     .await
@@ -563,16 +575,21 @@ impl AppState {
                 .as_ref()
                 .and_then(|v| v.get("ramUsedGB"))
                 .and_then(Value::as_f64);
-            self.leak_guard_check(id, ark, &st.dash, players.len(), svc_uptime_s, live)
+            let online = players_read.then_some(players.len());
+            self.leak_guard_check(id, ark, &st.dash, online, svc_uptime_s, live)
                 .await;
         }
         self.with(|i| {
             if let Some(f) = any_feed {
                 i.cache.feed = f;
             }
-            i.cache.connected = true;
-            i.cache.error = None;
-            i.cache.updated_at = now_ms();
+            // without Proxmox nothing was measured: keep the old moment, so the page shows the age
+            i.cache.connected = unreachable.is_none();
+            if unreachable.is_none() {
+                i.cache.updated_at = now_ms();
+                i.cache.updated = Some(Instant::now());
+            }
+            i.cache.error = unreachable;
             i.refreshed_at = Some(Instant::now());
         });
         self.rounds.send_replace(());
@@ -584,7 +601,7 @@ impl AppState {
         id: &str,
         ark: &Arc<ArkInstance>,
         dash: &str,
-        players: usize,
+        players: Option<usize>,
         svc_uptime_s: f64,
         ram_live_gb: Option<f64>,
     ) {
@@ -594,7 +611,7 @@ impl AppState {
         }
         let Some(live) = ram_live_gb else { return };
         if live < g.ram_gb
-            || players > 0
+            || players != Some(0)
             || svc_uptime_s == 0.0
             || svc_uptime_s < g.min_uptime_h * 3600.0
         {
@@ -841,7 +858,7 @@ async fn route(st: &Arc<AppState>, r: &Req<'_>) -> Option<Response> {
     }
     // a button press counts as looking, so the result shows up quickly
     if !get && !r.background {
-        st.viewer().await;
+        st.mark_seen();
     }
     match (s.len(), s.get(1).copied()) {
         (2, Some(x)) if seg_is(x, "health") && get => {
@@ -965,7 +982,9 @@ fn state_json(st: &Arc<AppState>) -> Response {
         jr(
             200,
             &json!({
-                "updatedAt": num(i.cache.updated_at), "connected": i.cache.connected, "error": i.cache.error,
+                "updatedAt": num(i.cache.updated_at),
+                "ageMs": i.cache.updated.map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                "connected": i.cache.connected, "error": i.cache.error,
                 "host": i.cache.host.clone().map_or(Value::Null, Value::Object), "instances": instances, "feed": i.cache.feed,
             }),
         )

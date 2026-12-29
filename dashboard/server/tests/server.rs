@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use ark_dashboard::config::Config;
 use ark_dashboard::exec::{Exec, ExecOut, ShellOpts};
 use ark_dashboard::fake::FakeVm;
 use ark_dashboard::server::{AppState, app};
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
@@ -226,6 +228,76 @@ async fn leak_guard_restarts_an_empty_world_over_the_ceiling_and_never_one_with_
     assert_eq!(entries[0]["target"], "Ragnarok");
 }
 
+/// The fake VM with an RCON that does not answer `ListPlayers` while `mode` is not 0.
+struct DeadRcon(FakeVm, AtomicUsize);
+
+#[async_trait]
+impl Exec for DeadRcon {
+    async fn guest_shell(&self, script: &str, opts: ShellOpts) -> Result<ExecOut, String> {
+        let list = opts.input.as_deref().is_some_and(|i| i.ends_with("ListPlayers"));
+        let out = |exitcode, err: &str| ExecOut {
+            exitcode,
+            out: String::new(),
+            err: err.into(),
+        };
+        match self.1.load(SeqCst) {
+            1 if list => Err("guest agent timeout".into()),
+            2 if list => Ok(out(3, "__RCON_ERR__ timed out")),
+            // the command itself died without saying anything
+            3 if list => Ok(out(1, "")),
+            _ => self.0.guest_shell(script, opts).await,
+        }
+    }
+    async fn guest_exec(&self, args: &[&str], opts: ShellOpts) -> Result<ExecOut, String> {
+        self.0.guest_exec(args, opts).await
+    }
+    async fn vm_status(&self) -> Result<Value, String> {
+        self.0.vm_status().await
+    }
+    async fn rrddata(&self) -> Result<Vec<Value>, String> {
+        self.0.rrddata().await
+    }
+    async fn vm_power(&self, action: &str) -> Result<(), String> {
+        self.0.vm_power(action).await
+    }
+}
+
+#[tokio::test]
+async fn leak_guard_leaves_a_world_alone_while_rcon_does_not_answer() {
+    let vm = Arc::new(DeadRcon(FakeVm::new(false), AtomicUsize::new(1)));
+    let exec: Arc<dyn Exec> = vm.clone();
+    let st = AppState::new(
+        cfg(&[
+            ("ARK_LEAK_GUARD_GB", "5"),
+            ("ARK_LEAK_GUARD_MIN_UPTIME_H", "0.01"),
+        ]),
+        exec,
+    );
+    let audit = async || {
+        let (_, b) = call(&st, "GET", "/api/audit", Some(&basic("admin", "pw")), None).await;
+        let v: Value = serde_json::from_str(&b).expect("json");
+        v["audit"].as_array().expect("audit").clone()
+    };
+    // Ragnarok is empty and TheIsland has players: without an answer neither may be touched
+    vm.0.guest_shell(
+        "systemctl start ark-ragnarok 2>&1; echo \"exit=$?\"",
+        ShellOpts::default(),
+    )
+    .await
+    .expect("exec");
+    st.sync_maps().await;
+    for mode in 1..=3 {
+        vm.1.store(mode, SeqCst);
+        st.refresh().await;
+        assert!(audit().await.is_empty(), "restarted with RCON mode {mode}");
+    }
+    vm.1.store(0, SeqCst);
+    st.refresh().await;
+    let entries = audit().await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["target"], "Ragnarok");
+}
+
 #[tokio::test]
 async fn static_files_stay_inside_the_frontend_folder() {
     let dir = std::env::temp_dir().join(format!("ark-dash-static-{}", std::process::id()));
@@ -400,6 +472,9 @@ async fn an_unreachable_host_gives_unknown_not_stopped_and_500s_with_the_reason(
     let (_, b) = call(&st, "GET", "/api/state", Some(&a), None).await;
     assert_eq!(island(&state(&b)), "running");
 
+    let (_, b) = call(&st, "GET", "/api/state", Some(&a), None).await;
+    let before = state(&b)["updatedAt"].clone();
+
     fake.set_down(Some(
         "Proxmox POST /agent/exec \u{2192} HTTP 500 QEMU guest agent is not running",
     ));
@@ -407,10 +482,9 @@ async fn an_unreachable_host_gives_unknown_not_stopped_and_500s_with_the_reason(
     st.refresh().await;
     let (_, b) = call(&st, "GET", "/api/state", Some(&a), None).await;
     let v = state(&b);
-    assert_eq!(
-        v["connected"], true,
-        "the poller itself survives, like the original"
-    );
+    assert_eq!(v["connected"], false, "nothing was measured");
+    assert!(v["error"].as_str().unwrap_or("").contains("HTTP 500"));
+    assert_eq!(v["updatedAt"], before, "the old moment stays");
     assert_eq!(v["host"], Value::Null);
     assert_eq!(
         v["instances"].as_array().expect("instances").len(),

@@ -529,7 +529,8 @@ impl ArkInstance {
                 players.push(json!({"slot": c[1].parse::<i64>().unwrap_or(0), "name": js_trim(&c[2]), "id": &c[3]}));
             }
         }
-        Ok(json!({"ok": true, "players": players}))
+        // no names and no "no players" either: that is not a list (empty or unexpected output)
+        Ok(json!({"ok": !players.is_empty(), "players": players}))
     }
 
     async fn paths(&self) -> Result<Paths, String> {

@@ -181,6 +181,7 @@ html,body{margin:0;padding:0;background:#0A0C10}
         </div>
       </sc-if>
       </div>
+      <sc-if value="{{ dataOld }}" hint-placeholder-val="{{ false }}"><div role="status" style="font-size:11px;font-weight:600;color:var(--amber);font-family:'JetBrains Mono',monospace;white-space:nowrap">{{ dataAge }}</div></sc-if>
       <div class="ark-hide-m" style="text-align:right;font-family:'JetBrains Mono',monospace;padding-left:4px">
         <div style="font-size:15px;font-weight:600;letter-spacing:.02em">{{ clock }}</div>
         <div style="font-size:11px;color:var(--mute)">{{ date }}</div>

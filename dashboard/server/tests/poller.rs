@@ -19,6 +19,9 @@ struct Probe {
     vm: FakeVm,
     rounds: AtomicUsize,
     guest: AtomicUsize,
+    /// Times the disk space and the resource limits were listed.
+    disk: AtomicUsize,
+    limits: AtomicUsize,
     off: AtomicBool,
     slow: AtomicBool,
 }
@@ -27,6 +30,12 @@ struct Probe {
 impl Exec for Probe {
     async fn guest_shell(&self, script: &str, opts: ShellOpts) -> Result<ExecOut, String> {
         self.guest.fetch_add(1, SeqCst);
+        if script.starts_with("df -B1 ") {
+            self.disk.fetch_add(1, SeqCst);
+        }
+        if script.contains("-p CPUQuotaPerSecUSec") {
+            self.limits.fetch_add(1, SeqCst);
+        }
         self.vm.guest_shell(script, opts).await
     }
     async fn guest_exec(&self, args: &[&str], opts: ShellOpts) -> Result<ExecOut, String> {
@@ -53,17 +62,24 @@ impl Exec for Probe {
 }
 
 async fn started() -> (Arc<AppState>, Arc<Probe>) {
-    let env: HashMap<&str, &str> = [
+    started_with(&[]).await
+}
+
+async fn started_with(extra: &[(&str, &str)]) -> (Arc<AppState>, Arc<Probe>) {
+    let mut env: HashMap<&str, &str> = [
         ("ARK_EXEC_MODE", "fake"),
         ("DASH_AUTH_DISABLED", "1"),
         ("ARK_FRONTEND_DIR", "/nonexistent"),
     ]
     .into();
+    env.extend(extra.iter().copied());
     let cfg = Config::from_env(&|k| env.get(k).map(|v| (*v).to_string())).expect("config");
     let probe = Arc::new(Probe {
         vm: FakeVm::new(false),
         rounds: AtomicUsize::new(0),
         guest: AtomicUsize::new(0),
+        disk: AtomicUsize::new(0),
+        limits: AtomicUsize::new(0),
         off: AtomicBool::new(false),
         slow: AtomicBool::new(false),
     });
@@ -72,6 +88,8 @@ async fn started() -> (Arc<AppState>, Arc<Probe>) {
     let poller = st.clone();
     tokio::spawn(async move { poller.poll().await });
     probe.rounds.store(0, SeqCst);
+    probe.disk.store(0, SeqCst);
+    probe.limits.store(0, SeqCst);
     (st, probe)
 }
 
@@ -154,6 +172,83 @@ async fn a_slow_round_holds_the_viewer_at_most_2500_ms_and_keeps_the_real_time()
     let v = state(&st, false).await;
     assert_eq!(t.elapsed().as_millis(), 2500);
     assert_eq!(v["updatedAt"], before);
+    assert!(v["ageMs"].as_u64().expect("ageMs") >= 200_000, "{}", v["ageMs"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lists_are_read_every_few_rounds_while_watched_and_every_round_otherwise() {
+    let (st, p) = started().await;
+    watch_for(&st, 600, false).await;
+    // about 100 rounds, the lists once every 5 of them, for both worlds
+    let (disk, limits) = (p.disk.load(SeqCst), p.limits.load(SeqCst));
+    assert!((18..=22).contains(&disk), "{disk}");
+    assert!((36..=44).contains(&limits), "{limits}");
+    sleep(Duration::from_secs(100)).await;
+    let (rounds, disk, limits) = (&p.rounds, &p.disk, &p.limits);
+    for c in [rounds, disk, limits] {
+        c.store(0, SeqCst);
+    }
+    sleep(Duration::from_secs(3000)).await;
+    assert_eq!(disk.load(SeqCst), rounds.load(SeqCst));
+    assert_eq!(limits.load(SeqCst), 2 * rounds.load(SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_leak_guard_restarts_through_the_poller_without_a_viewer() {
+    let (st, p) = started_with(&[
+        ("ARK_LEAK_GUARD_GB", "5"),
+        ("ARK_LEAK_GUARD_MIN_UPTIME_H", "0.01"),
+    ])
+    .await;
+    // started after the first round: only the poller can notice it
+    p.vm.guest_shell(
+        "systemctl start ark-ragnarok 2>&1; echo \"exit=$?\"",
+        ShellOpts::default(),
+    )
+    .await
+    .expect("exec");
+    sleep(Duration::from_secs(301)).await;
+    let r = app(st.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let v: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(v["audit"][0]["who"], "leak-guard", "{v}");
+    assert_eq!(v["audit"][0]["target"], "Ragnarok");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_button_does_not_wait_and_speeds_up_the_poller() {
+    let (st, p) = started().await;
+    p.slow.store(true, SeqCst);
+    sleep(Duration::from_secs(200)).await;
+    let t = Instant::now();
+    let r = app(st.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rcon")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"theisland","command":"SaveWorld"}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(r.status(), 200);
+    assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+    p.slow.store(false, SeqCst);
+    sleep(Duration::from_secs(60)).await;
+    // one slow round of 20 s, then every 6 s for the rest of the watched minute
+    let rounds = p.rounds.load(SeqCst);
+    assert!((6..=11).contains(&rounds), "{rounds}");
 }
 
 #[tokio::test(start_paused = true)]

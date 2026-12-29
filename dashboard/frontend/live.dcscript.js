@@ -253,7 +253,7 @@ class Component extends DCLogic {
     this.refreshState();
     this.ensureCatalog(); setTimeout(()=>{ this.loadSchedule(); this.loadAudit(); }, 2500);
     this._t=setInterval(()=>this.refreshState(), 4000);
-    this._vis=()=>this.refreshState(); document.addEventListener('visibilitychange',this._vis);
+    this._vis=()=>{ this.setState({now:new Date()}); this.refreshState(); }; document.addEventListener('visibilitychange',this._vis);
     this._c=setInterval(()=>this.setState({now:new Date()}),1000);
     this._lg=setInterval(()=>{ if(this.state.view==='console' && !document.hidden) this.refreshConsole(); }, 5000);
     this._key=(e)=>{ if((e.metaKey||e.ctrlKey)&&(e.key==='k'||e.key==='K')){ e.preventDefault(); this.setState(s=>({palette:!s.palette})); } else if(e.key==='Escape'){ this.setState({palette:false}); } };
@@ -272,7 +272,7 @@ class Component extends DCLogic {
   refreshState(){
     // a hidden tab is not a viewer: the server may then poll slowly
     if(document.hidden) return;
-    api('/api/state').then(live=>{ if(live && !live.error===false){} this.setState({live:live||this.state.live}); })
+    api('/api/state').then(live=>{ if(live) live.at=[Date.now(),performance.now()]; this.setState({live:live||this.state.live}); })
       .catch(e=>this.setState(s=>({live:Object.assign({},s.live,{connected:false,error:String(e)})})));
   }
   refreshConsole(){
@@ -583,8 +583,11 @@ class Component extends DCLogic {
     const s=this.state; const v=s.view; const live=s.live||{};
     const rawInsts = live.instances||[];
     // old figures must never look new (the server polls slowly when nobody watches)
-    const ageS = live.updatedAt ? (Date.now()-live.updatedAt)/1000 : 0;
-    const old = live.connected && ageS>30;
+    // the server says how old; add the time since receipt (performance.now() stands still while the device sleeps)
+    const since = live.at ? Math.max(Date.now()-live.at[0], performance.now()-live.at[1]) : 0;
+    const ageS = live.updatedAt ? ((live.ageMs||0)+since)/1000 : 0;
+    const old = ageS>30;
+    const ageText = 'data is '+(ageS<90?Math.round(ageS)+' s':Math.round(ageS/60)+' min')+' old';
     const vmOff = (live.host||{}).vmStatus==='stopped';
     const insts = rawInsts.map(m=>{
       let st = m.status||'unknown';
@@ -756,10 +759,11 @@ class Component extends DCLogic {
       instBars: insts.map(i=>({style:{flex:'1',height:'5px',borderRadius:'99px',background:(STATUS[i.st]||STATUS.unknown).c}})),
       host:hostCard, connected:live.connected, connError:live.error,
       clusterHealth: old ? 'Refreshing…' : live.connected ? (running>0?'Online':'Offline') : 'Connecting…',
+      dataOld: old, dataAge: ageText,
       clusterColor: live.connected && !old ? (running>0?'var(--green)':'var(--red)') : 'var(--amber)',
       clusterEdge: live.connected && !old ? (running>0?'rgba(55,214,122,.3)':'rgba(255,91,91,.3)') : 'rgba(255,178,62,.3)',
       clusterTint: live.connected && !old ? (running>0?'rgba(55,214,122,.14)':'rgba(255,91,91,.14)') : 'rgba(255,178,62,.14)',
-      clusterSub: old ? 'data is '+(ageS<90?Math.round(ageS)+' s':Math.round(ageS/60)+' min')+' old' : vmOff ? 'ARK VM is off' : live.connected ? (totalPlayers+' online · '+running+' running') : (live.error?String(live.error).slice(0,28):'reaching the ARK VM…'),
+      clusterSub: old ? ageText : vmOff ? 'ARK VM is off' : live.connected ? (totalPlayers+' online · '+running+' running') : (live.error?String(live.error).slice(0,28):'reaching the ARK VM…'),
       hasEvent:false, eventLabel:'', eventDesc:'', eventWhen:'',
       totalMax: provMax||70, playersTrend:'',
       // settings General tab (real)
