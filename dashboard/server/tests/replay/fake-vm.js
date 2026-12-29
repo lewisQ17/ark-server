@@ -130,7 +130,7 @@ class FakeVm {
       if (sv) { sv.cpuQuota = `${+m[2] * 10}ms`; sv.memMax = String(+m[4] * 1073741824); }
       return ok('rc=0\n');
     }
-    if ((m = /^systemctl (start|stop|restart) (\S+) 2>&1; echo "exit=\$\?"/.exec(script))) {
+    if ((m = /^(?:runuser -u \S+ -- sh -c .*\.hold.* 2>\/dev\/null; )?systemctl (start|stop|restart) (\S+) 2>&1; echo "exit=\$\?"/.exec(script))) {
       const sv = s.services[m[2]];
       if (!sv) return ok(`Failed to ${m[1]} ${m[2]}.service: Unit ${m[2]}.service not found.\nexit=5\n`);
       sv.state = m[1] === 'stop' ? 'inactive' : 'active';
@@ -209,6 +209,10 @@ class FakeVm {
       m = /^ls -1t '([^']+)'/.exec(script);
       const names = Object.keys(s.files).filter((p) => p.startsWith(m[1] + '/')).map((p) => p.slice(m[1].length + 1)).sort().reverse();
       return ok(names.map((n) => { const meta = /^#backup (\S+) (.+)$/.exec(s.files[`${m[1]}/${n}`]) || []; return `${n}|${meta[1] || '1M'}|${meta[2] || '2026-01-01 00:00:00'}`; }).join('\n') + (names.length ? '\n' : ''));
+    }
+    if (script.startsWith('runuser -u ') && script.includes("dashboard-restore.sh' check")) {
+      const damaged = Object.entries(s.files).some(([p, body]) => script.includes(p) && body.startsWith('#damaged'));
+      return ok(damaged ? 'FAILED snapshot is damaged, nothing changed\n' : 'OK\n');
     }
     if (script.startsWith('runuser -u ') && script.includes('dashboard-backup.sh')) {
       m = /bash '[^']*dashboard-backup\.sh' '([^']+)' '[^']+' '([^']+)'/.exec(script);

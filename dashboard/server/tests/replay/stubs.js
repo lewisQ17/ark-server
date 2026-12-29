@@ -80,6 +80,9 @@ function pveHandler(vm) {
         out = await vm.guestShell(cmd[6], { asUser: cmd[2], inputData });
       } else if (cmd.length === 3 && cmd[0] === '/bin/bash' && cmd[1] === '-lc') {
         out = await vm.guestShell(cmd[2], { inputData });
+      } else if (cmd[0] === '/usr/sbin/runuser' && cmd[1] === '-u' && cmd[3] === '--') {
+        // files in the game folders are written as the game user since dc1fdfb
+        out = await vm.guestExec(cmd.slice(4), { asUser: cmd[2], inputData });
       } else {
         out = await vm.guestExec(cmd, { inputData });
       }
