@@ -641,7 +641,8 @@ impl ArkInstance {
             })
             .collect();
         let merged = merged.join("\n");
-        self.exec
+        let w = self
+            .exec
             .guest_exec(
                 &["/bin/sh", "-c", &format!("cat > {}", shq(&path))],
                 ShellOpts::user(&self.user)
@@ -649,6 +650,11 @@ impl ArkInstance {
                     .timeout(15_000),
             )
             .await?;
+        if w.exitcode != 0 {
+            return Ok(
+                json!({"ok": false, "error": format!("could not write {path}: {}", js_trim(&w.err))}),
+            );
+        }
         self.caches.lk().cfg = None;
         Ok(json!({"ok": true, "path": path}))
     }
@@ -1221,7 +1227,13 @@ impl ArkInstance {
             } else {
                 "Scheduled announcement".to_string()
             };
-            slice_units(&ascii_safe(&raw.replace(['"', '\r', '\n'], "")), 120)
+            // The message ends up inside double quotes on a crontab line that /bin/sh runs later: keep only characters
+            // that mean nothing there (no $ ` \ " or %, which cron treats as a newline).
+            let safe: String = ascii_safe(&raw)
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || " .,!?:;'()+-=/_#&@*".contains(*c))
+                .collect();
+            slice_units(&safe, 120)
         };
         let msg = clean(message);
         if !ok_cron(&cron_s) {
@@ -1708,12 +1720,17 @@ pub async fn delete_map(
     let dir = cfg.dir();
     let svc = format!("ark-{}.service", display.to_lowercase());
     let md = format!("{dir}/maps/{display}");
-    let script = format!(
-        "systemctl stop {svc} 2>/dev/null; systemctl disable {svc} 2>/dev/null; rm -f /etc/systemd/system/{svc}; systemctl daemon-reload; MCF={}/map.conf; if [ -f \"$MCF\" ]; then GP=$(grep -E '^GamePort=' \"$MCF\" | tail -1 | cut -d= -f2); QP=$(grep -E '^QueryPort=' \"$MCF\" | tail -1 | cut -d= -f2); RP=$(grep -E '^RCONPort=' \"$MCF\" | tail -1 | cut -d= -f2); [ -n \"$GP\" ] && ufw --force delete allow \"$GP\"/udp 2>/dev/null; [ -n \"$QP\" ] && ufw --force delete allow \"$QP\"/udp 2>/dev/null; [ -n \"$RP\" ] && ufw --force delete allow \"$RP\"/tcp 2>/dev/null; fi; runuser -u {} -- rm -rf {}; MC={}/config/maps.conf; [ -f \"$MC\" ] && grep -v \"^{display}|\" \"$MC\" > \"$MC.tmp\" && mv \"$MC.tmp\" \"$MC\"; echo DELETED",
-        shq(&md),
-        cfg.user,
-        shq(&md),
+    // maps.conf lives in a folder of the game user, so it is rewritten as that user (never as root: symlinks).
+    let maps_conf = format!(
+        "MC={}/config/maps.conf; [ -f \"$MC\" ] && grep -v \"^{display}|\" \"$MC\" > \"$MC.tmp\" && mv \"$MC.tmp\" \"$MC\"",
         shq(&dir)
+    );
+    let script = format!(
+        "systemctl stop {svc} 2>/dev/null; systemctl disable {svc} 2>/dev/null; rm -f /etc/systemd/system/{svc}; systemctl daemon-reload; MCF={}/map.conf; if [ -f \"$MCF\" ]; then GP=$(grep -E '^GamePort=' \"$MCF\" | tail -1 | cut -d= -f2); QP=$(grep -E '^QueryPort=' \"$MCF\" | tail -1 | cut -d= -f2); RP=$(grep -E '^RCONPort=' \"$MCF\" | tail -1 | cut -d= -f2); [ -n \"$GP\" ] && ufw --force delete allow \"$GP\"/udp 2>/dev/null; [ -n \"$QP\" ] && ufw --force delete allow \"$QP\"/udp 2>/dev/null; [ -n \"$RP\" ] && ufw --force delete allow \"$RP\"/tcp 2>/dev/null; fi; runuser -u {user} -- rm -rf {}; runuser -u {user} -- sh -c {}; echo DELETED",
+        shq(&md),
+        shq(&md),
+        shq(&maps_conf),
+        user = cfg.user,
     );
     let r = exec
         .guest_shell(&script, ShellOpts::default().timeout(20_000))

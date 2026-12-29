@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ark_dashboard::config::Config;
-use ark_dashboard::exec::{Exec, ShellOpts};
+use ark_dashboard::exec::{Exec, ExecOut, ShellOpts};
 use ark_dashboard::fake::FakeVm;
 use ark_dashboard::server::{AppState, app};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 fn cfg(extra: &[(&str, &str)]) -> Config {
@@ -462,4 +462,125 @@ async fn an_unreachable_host_gives_unknown_not_stopped_and_500s_with_the_reason(
     st.refresh().await;
     let (_, b) = call(&st, "GET", "/api/state", Some(&a), None).await;
     assert_eq!(island(&state(&b)), "running");
+}
+
+#[tokio::test]
+async fn an_announcement_cannot_carry_shell_syntax_into_the_crontab() {
+    let st = booted(&[]).await;
+    let a = basic("admin", "pw");
+    let body = json!({
+        "taskType": "broadcast",
+        "cron": "0 4 * * *",
+        "message": "Hi $(id) `reboot` ${HOME} 50% \\ \"q\" | <x> - it's at 4:00, ok? (yes) + 2/3!"
+    })
+    .to_string();
+    let (status, out) = call(
+        &st,
+        "POST",
+        "/api/schedule/theisland",
+        Some(&a),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let v: Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], true, "{out}");
+    let line = v["lines"][0].as_str().expect("line");
+    let msg = line
+        .split_once("\"Broadcast ")
+        .and_then(|(_, r)| r.strip_suffix('"'))
+        .expect("message");
+    assert!(
+        !msg.contains(['$', '`', '\\', '%', '"', '|', '<', '>']),
+        "{msg}"
+    );
+    // ordinary punctuation stays
+    assert!(msg.contains("- it's at 4:00, ok? (yes) + 2/3!"), "{msg}");
+}
+
+/// The fake VM, except that writing a file fails (as for a file that is still owned by root).
+struct ReadOnlyVm(FakeVm);
+
+#[async_trait::async_trait]
+impl Exec for ReadOnlyVm {
+    async fn guest_shell(&self, script: &str, opts: ShellOpts) -> Result<ExecOut, String> {
+        self.0.guest_shell(script, opts).await
+    }
+    async fn guest_exec(&self, _: &[&str], _: ShellOpts) -> Result<ExecOut, String> {
+        Ok(ExecOut {
+            exitcode: 1,
+            out: String::new(),
+            err: "Permission denied".into(),
+        })
+    }
+    async fn vm_status(&self) -> Result<Value, String> {
+        self.0.vm_status().await
+    }
+    async fn rrddata(&self) -> Result<Vec<Value>, String> {
+        self.0.rrddata().await
+    }
+    async fn vm_power(&self, action: &str) -> Result<(), String> {
+        self.0.vm_power(action).await
+    }
+}
+
+#[tokio::test]
+async fn a_config_that_could_not_be_written_is_not_reported_as_saved() {
+    let st = AppState::new(cfg(&[]), Arc::new(ReadOnlyVm(FakeVm::new(false))));
+    st.sync_maps().await;
+    st.refresh().await;
+    let a = basic("admin", "pw");
+    let (_, out) = call(
+        &st,
+        "POST",
+        "/api/config/theisland/raw",
+        Some(&a),
+        Some(r#"{"file":"gus","content":"[ServerSettings]\n"}"#),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], false, "{out}");
+    assert!(out.contains("Permission denied"), "{out}");
+}
+
+/// The fake VM that remembers the shell scripts it was given.
+struct Recorder(FakeVm, std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl Exec for Recorder {
+    async fn guest_shell(&self, script: &str, opts: ShellOpts) -> Result<ExecOut, String> {
+        self.1.lock().expect("log").push(script.to_string());
+        self.0.guest_shell(script, opts).await
+    }
+    async fn guest_exec(&self, args: &[&str], opts: ShellOpts) -> Result<ExecOut, String> {
+        self.0.guest_exec(args, opts).await
+    }
+    async fn vm_status(&self) -> Result<Value, String> {
+        self.0.vm_status().await
+    }
+    async fn rrddata(&self) -> Result<Vec<Value>, String> {
+        self.0.rrddata().await
+    }
+    async fn vm_power(&self, action: &str) -> Result<(), String> {
+        self.0.vm_power(action).await
+    }
+}
+
+#[tokio::test]
+async fn removing_a_map_rewrites_maps_conf_as_the_game_user() {
+    let rec = Arc::new(Recorder(FakeVm::new(false), Default::default()));
+    let exec: Arc<dyn Exec> = rec.clone();
+    ark_dashboard::ark::delete_map(&exec, &cfg(&[]).ark, "TheIsland")
+        .await
+        .expect("delete");
+    let script = rec.1.lock().expect("log").join("\n");
+    // the script runs as root; everything that touches maps.conf sits inside the runuser part
+    let (as_root, as_user) = script
+        .split_once("runuser -u arkadmin -- sh -c '")
+        .unwrap_or_else(|| panic!("maps.conf step must run as arkadmin: {script}"));
+    assert!(!as_root.contains("maps.conf"), "{script}");
+    assert!(
+        as_user.contains("maps.conf") && as_user.contains("mv "),
+        "{script}"
+    );
 }

@@ -408,7 +408,7 @@ async fn guest_shell_builds_the_runuser_command_and_polls() {
     );
     assert!(form.contains(&("input-data".into(), "secret\nSaveWorld".into())));
 
-    // without a user: plain bash, and guest_exec ignores the user like the original
+    // without a user: plain bash and no runuser; guest_exec with a user must drop to that user, never stay root
     pve.guest_shell("id", ShellOpts::default())
         .await
         .expect("root");
@@ -431,7 +431,32 @@ async fn guest_shell_builds_the_runuser_command_and_polls() {
             .collect::<Vec<_>>()
     };
     assert_eq!(cmds(&execs[1]), ["/bin/bash", "-lc", "id"]);
-    assert_eq!(cmds(&execs[2]), ["/bin/sh", "-c", "cat > /x"]);
+    assert_eq!(
+        cmds(&execs[2]),
+        [
+            "/usr/sbin/runuser",
+            "-u",
+            "arkadmin",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat > /x"
+        ]
+    );
+    assert!(execs[2].contains(&("input-data".into(), "data".into())));
+
+    pve.guest_exec(&["/bin/sh", "-c", "cat > /etc/x"], ShellOpts::default())
+        .await
+        .expect("root exec");
+    let last = decode_form(
+        &stub
+            .log()
+            .iter()
+            .rfind(|s| s.path.ends_with("/agent/exec"))
+            .expect("exec")
+            .body,
+    );
+    assert_eq!(cmds(&last), ["/bin/sh", "-c", "cat > /etc/x"]);
 }
 
 #[tokio::test]

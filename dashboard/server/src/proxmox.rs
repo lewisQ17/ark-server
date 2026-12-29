@@ -254,31 +254,30 @@ impl Proxmox {
     }
 }
 
+/// The guest agent runs everything as root: with a user, drop to that user first.
+fn run_as(user: Option<&str>, args: &[&str]) -> Vec<String> {
+    let prefix: &[&str] = match user {
+        Some(u) => &["/usr/sbin/runuser", "-u", u, "--"],
+        None => &[],
+    };
+    prefix
+        .iter()
+        .chain(args)
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 #[async_trait]
 impl Exec for Proxmox {
     async fn guest_shell(&self, script: &str, opts: ShellOpts) -> Result<ExecOut, String> {
-        let cmd: Vec<String> = match &opts.as_user {
-            Some(u) => [
-                "/usr/sbin/runuser",
-                "-u",
-                u,
-                "--",
-                "/bin/bash",
-                "-lc",
-                script,
-            ]
-            .map(String::from)
-            .to_vec(),
-            None => ["/bin/bash", "-lc", script].map(String::from).to_vec(),
-        };
+        let cmd = run_as(opts.as_user.as_deref(), &["/bin/bash", "-lc", script]);
         let _q = self.queue.lock().await;
         self.exec_inner(&cmd, opts.input.as_deref(), opts.timeout_ms)
             .await
     }
 
-    /// Like the original, `as_user` is not applied here: only `guest_shell` wraps the command in `runuser`.
     async fn guest_exec(&self, args: &[&str], opts: ShellOpts) -> Result<ExecOut, String> {
-        let cmd: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let cmd = run_as(opts.as_user.as_deref(), args);
         let _q = self.queue.lock().await;
         self.exec_inner(&cmd, opts.input.as_deref(), opts.timeout_ms)
             .await
