@@ -14,6 +14,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Duration, Instant};
 
 use crate::ark::{self, ArkInstance, DiscoveredMap};
 use crate::config::{Config, OFFICIAL_MAPS};
@@ -24,6 +26,12 @@ use crate::util::{
 };
 
 const CATALOG: &str = include_str!("catalog.json");
+/// Someone is watching while the last request without `X-Achtergrond: 1` is younger than this.
+const WATCHED: Duration = Duration::from_secs(60);
+/// Poll interval while nobody is watching (the leak guard still needs rounds).
+const IDLE: Duration = Duration::from_secs(300);
+/// How long the first viewer after a quiet spell waits for a fresh round.
+const FRESH_WAIT: Duration = Duration::from_millis(2500);
 
 #[derive(Clone)]
 enum Rsc {
@@ -32,13 +40,16 @@ enum Rsc {
     Val(Value),
 }
 
+/// Graph points of one world: cpu, ram and the moment of each.
+type Hist = (Vec<f64>, Vec<f64>, Vec<Instant>);
+
 struct Cache {
     updated_at: f64,
     connected: bool,
     error: Option<String>,
     host: Option<Map<String, Value>>,
     instances: Vec<(String, Value)>,
-    hist: HashMap<String, (Vec<f64>, Vec<f64>)>,
+    hist: HashMap<String, Hist>,
     feed: Vec<Value>,
     disk_used: Option<f64>,
     disk_total: Option<f64>,
@@ -51,7 +62,12 @@ struct Inner {
     cache: Cache,
     audit: Vec<Value>,
     guard: HashMap<String, f64>,
-    cycle: u64,
+    /// When the maps, disk space and resource limits were last listed.
+    listed_at: Option<Instant>,
+    /// Last request from someone who is watching.
+    seen: Option<Instant>,
+    /// End of the last completed round.
+    refreshed_at: Option<Instant>,
 }
 
 pub struct AppState {
@@ -60,6 +76,10 @@ pub struct AppState {
     pub udm: Option<crate::unifi::Unifi>,
     throttle: crate::security::Throttle,
     inner: Mutex<Inner>,
+    /// Makes the poller recompute when the next round is due.
+    wake: Notify,
+    /// Signalled after every round.
+    rounds: watch::Sender<()>,
 }
 
 impl AppState {
@@ -94,8 +114,12 @@ impl AppState {
                 },
                 audit: Vec::new(),
                 guard: HashMap::new(),
-                cycle: 0,
+                listed_at: None,
+                seen: None,
+                refreshed_at: None,
             }),
+            wake: Notify::new(),
+            rounds: watch::Sender::new(()),
         })
     }
 
@@ -141,7 +165,7 @@ impl AppState {
             i.discovered = found;
             for (id, inst) in fresh {
                 if !i.arks.iter().any(|(k, _)| *k == id) {
-                    i.cache.hist.insert(id.clone(), (Vec::new(), Vec::new()));
+                    i.cache.hist.insert(id.clone(), Default::default());
                     i.arks.push((id, inst));
                 }
             }
@@ -188,10 +212,67 @@ impl AppState {
         })
     }
 
+    fn every(&self) -> Duration {
+        Duration::from_millis(self.cfg.poll_interval_ms)
+    }
+
+    /// Someone is looking: poll fast again. If the figures are old, wait briefly for a new round.
+    async fn viewer(&self) {
+        let mut done = self.rounds.subscribe();
+        let wait = self.with(|i| {
+            let now = Instant::now();
+            let quiet = i.seen.replace(now).is_none_or(|t| now - t > WATCHED);
+            i.refreshed_at.is_some_and(|t| {
+                let age = now - t;
+                age > WATCHED.max(self.every() * 2) || (quiet && age > self.every())
+            })
+        });
+        self.wake.notify_one();
+        if wait {
+            let _ = tokio::time::timeout(FRESH_WAIT, done.changed()).await;
+        }
+    }
+
+    /// Rounds for as long as the server runs: every poll interval while watched, otherwise every [`IDLE`].
+    pub async fn poll(&self) {
+        let mut last = Instant::now();
+        loop {
+            let watched = self.with(|i| i.seen.is_some_and(|t| t.elapsed() <= WATCHED));
+            let gap = if watched {
+                self.every()
+            } else {
+                IDLE.max(self.every())
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(last + gap) => {}
+                () = self.wake.notified() => continue,
+            }
+            last = Instant::now();
+            self.refresh().await;
+        }
+    }
+
     /// One poll cycle: host metrics, every world's status, players, config summary and the leak guard.
     pub async fn refresh(&self) {
-        let cycle_before = self.with(|i| i.cycle);
-        if cycle_before.is_multiple_of(self.cfg.discover_every_n) {
+        let status_cur = self.exec.vm_status().await.ok();
+        // A VM that Proxmox reports as stopped is normal: no guest calls, no old metrics.
+        let off = status_cur
+            .as_ref()
+            .and_then(|s| s.get("status"))
+            .and_then(Value::as_str)
+            == Some("stopped");
+        // Lists go by time, not by round count; half an interval of slack absorbs timer jitter.
+        let every_n = u32::try_from(self.cfg.discover_every_n).unwrap_or(u32::MAX);
+        let list_every = self.every() * every_n - self.every() / 2;
+        let due = !off
+            && self.with(|i| {
+                let due = i.listed_at.is_none_or(|t| t.elapsed() >= list_every);
+                if due {
+                    i.listed_at = Some(Instant::now());
+                }
+                due
+            });
+        if due {
             self.sync_maps().await;
             let dr = self
                 .exec
@@ -212,13 +293,12 @@ impl AppState {
                 });
             }
         }
-        let cycle = self.with(|i| {
-            i.cycle += 1;
-            i.cycle
-        });
 
-        let status_cur = self.exec.vm_status().await.ok();
-        let rrd = self.exec.rrddata().await.unwrap_or_default();
+        let rrd = if off {
+            Vec::new()
+        } else {
+            self.exec.rrddata().await.unwrap_or_default()
+        };
         let last = rrd
             .iter()
             .rfind(|p| !p.get("cpu").is_none_or(Value::is_null))
@@ -313,12 +393,26 @@ impl AppState {
         let arks: Vec<(String, Arc<ArkInstance>)> = self.with(|i| i.arks.clone());
         let mut any_feed: Option<Vec<Value>> = None;
         for (id, ark) in &arks {
-            let st = ark.status().await.unwrap_or_else(|_| ark::Status {
+            let no_status = |dash: &str| ark::Status {
                 state: String::new(),
-                dash: "unknown".into(),
+                dash: dash.into(),
                 start_ts: String::new(),
-            });
-            let cfg_summary = ark.config_summary().await.unwrap_or(Value::Null);
+            };
+            let st = if off {
+                no_status("stopped")
+            } else {
+                ark.status().await.unwrap_or_else(|_| no_status("unknown"))
+            };
+            // settings do not change while the VM is off: keep the last ones read
+            let cfg_summary = if off {
+                self.with(|i| {
+                    let old = i.cache.instances.iter().find(|(k, _)| k == id);
+                    old.and_then(|(_, v)| v.get("config").cloned())
+                })
+                .unwrap_or(Value::Null)
+            } else {
+                ark.config_summary().await.unwrap_or(Value::Null)
+            };
             let mut players: Vec<Value> = Vec::new();
             if st.dash == "running" {
                 players = ark
@@ -371,11 +465,15 @@ impl AppState {
                 let h = i.cache.hist.entry(id.clone()).or_default();
                 h.0.push(cpu_pct);
                 h.1.push(hist_ram);
-                if h.0.len() > self.cfg.hist_len {
+                h.2.push(Instant::now());
+                // the graph covers a fixed span of time, however far apart the rounds were
+                let span = self.every() * u32::try_from(self.cfg.hist_len).unwrap_or(u32::MAX);
+                while h.2.len() > self.cfg.hist_len
+                    || h.2.first().is_some_and(|t| t.elapsed() > span)
+                {
                     h.0.remove(0);
-                }
-                if h.1.len() > self.cfg.hist_len {
                     h.1.remove(0);
+                    h.2.remove(0);
                 }
             });
             let mut svc_uptime_s = 0.0;
@@ -390,12 +488,17 @@ impl AppState {
                     svc_uptime_s = ((now_ms() - t) / 1000.0).floor().max(0.0);
                 }
             }
-            let need_rsc = self.with(|i| {
-                matches!(
-                    i.cache.rsc.get(id).cloned().unwrap_or(Rsc::Unset),
-                    Rsc::Unset
-                )
-            }) || cycle.is_multiple_of(self.cfg.discover_every_n);
+            if off {
+                self.with(|i| i.cache.rsc.insert(id.clone(), Rsc::Unset));
+            }
+            let need_rsc = !off
+                && (due
+                    || self.with(|i| {
+                        matches!(
+                            i.cache.rsc.get(id).cloned().unwrap_or(Rsc::Unset),
+                            Rsc::Unset
+                        )
+                    }));
             if need_rsc {
                 let r = ark.resources().await.map_or(Rsc::Null, Rsc::Val);
                 self.with(|i| i.cache.rsc.insert(id.clone(), r));
@@ -470,7 +573,9 @@ impl AppState {
             i.cache.connected = true;
             i.cache.error = None;
             i.cache.updated_at = now_ms();
+            i.refreshed_at = Some(Instant::now());
         });
+        self.rounds.send_replace(());
     }
 
     /// ASA leaks memory over uptime: with no players online and RAM over the ceiling, save and restart that world.
@@ -713,6 +818,8 @@ struct Req<'a> {
     segs: Vec<String>,
     query: HashMap<String, String>,
     body: Map<String, Value>,
+    /// `X-Achtergrond: 1`: a program without anybody looking (master-dashboard).
+    background: bool,
 }
 
 impl Req<'_> {
@@ -732,13 +839,22 @@ async fn route(st: &Arc<AppState>, r: &Req<'_>) -> Option<Response> {
     if s.is_empty() || !seg_is(s[0], "api") {
         return None;
     }
+    // a button press counts as looking, so the result shows up quickly
+    if !get && !r.background {
+        st.viewer().await;
+    }
     match (s.len(), s.get(1).copied()) {
         (2, Some(x)) if seg_is(x, "health") && get => {
             return Some(st.with(|i| {
                 jr(200, &json!({"ok": true, "connected": i.cache.connected, "updatedAt": num(i.cache.updated_at), "error": i.cache.error, "maps": i.arks.len()}))
             }));
         }
-        (2, Some(x)) if seg_is(x, "state") && get => return Some(state_json(st)),
+        (2, Some(x)) if seg_is(x, "state") && get => {
+            if !r.background {
+                st.viewer().await;
+            }
+            return Some(state_json(st));
+        }
         (2, Some(x)) if seg_is(x, "rcon") && *m == Method::POST => {
             return Some(rcon_route(st, r).await);
         }
@@ -774,7 +890,7 @@ async fn route(st: &Arc<AppState>, r: &Req<'_>) -> Option<Response> {
                 None => jr(404, &json!({"error": "unknown instance"})),
                 Some((id, c)) => {
                     let mut o = c.as_object().cloned().unwrap_or_default();
-                    if let Some((c1, c2)) = i.cache.hist.get(id) {
+                    if let Some((c1, c2, _)) = i.cache.hist.get(id) {
                         o.insert("hist".into(), json!({"cpu": c1.iter().map(|x| num(*x)).collect::<Vec<_>>(), "ram": c2.iter().map(|x| num(*x)).collect::<Vec<_>>()}));
                     }
                     jr(200, &Value::Object(o))
@@ -836,7 +952,7 @@ fn state_json(st: &Arc<AppState>) -> Response {
             .map(|(id, c)| {
                 let g = |k: &str| c.get(k).cloned().unwrap_or(Value::Null);
                 let or = |k: &str, d: Value| if truthy(c.get(k)) { g(k) } else { d };
-                let hist = i.cache.hist.get(id).map_or(Value::Null, |(a, b)| json!({"cpu": a.iter().map(|x| num(*x)).collect::<Vec<_>>(), "ram": b.iter().map(|x| num(*x)).collect::<Vec<_>>()}));
+                let hist = i.cache.hist.get(id).map_or(Value::Null, |(a, b, _)| json!({"cpu": a.iter().map(|x| num(*x)).collect::<Vec<_>>(), "ram": b.iter().map(|x| num(*x)).collect::<Vec<_>>()}));
                 json!({
                     "id": g("id"), "name": g("name"), "code": g("code"), "map": g("map"), "emblem": g("emblem"), "gamemode": g("gamemode"),
                     "provisioned": true, "status": g("status"), "players": or("players", json!(0)), "max": g("max"),
@@ -1441,7 +1557,7 @@ async fn dispatch_inner(st: &Arc<AppState>, req: Request) -> Response {
             && parts.headers.contains_key(header::AUTHORIZATION)
         {
             let wait = st.throttle.failed(&ip, now_ms() as u64);
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            tokio::time::sleep(Duration::from_millis(wait)).await;
         }
         return r;
     }
@@ -1474,6 +1590,10 @@ async fn dispatch_inner(st: &Arc<AppState>, req: Request) -> Response {
         segs,
         query: parse_query(parts.uri.query()),
         body: body_map,
+        background: parts
+            .headers
+            .get("x-achtergrond")
+            .is_some_and(|v| v.as_bytes() == b"1"),
     };
     if let Some(resp) = route(st, &r).await {
         return resp;
@@ -1511,18 +1631,9 @@ pub async fn run(
     udm: Option<crate::unifi::Unifi>,
 ) -> Result<(), String> {
     let st = AppState::with_udm(cfg.clone(), exec, udm);
-    st.sync_maps().await;
     st.refresh().await;
-    let poll = st.clone();
-    let every = std::time::Duration::from_millis(cfg.poll_interval_ms);
-    tokio::spawn(async move {
-        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            t.tick().await;
-            poll.refresh().await;
-        }
-    });
+    let poller = st.clone();
+    tokio::spawn(async move { poller.poll().await });
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
